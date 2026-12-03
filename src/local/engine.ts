@@ -6,6 +6,7 @@ import { PdfPageRenderer, imageFileToOcrImages } from './imaging';
 import { convertImageWithMacSips, getOcrSupport, recognizePngs } from './ocr';
 import { linesToMarkdown } from './ocr/layout';
 import { withPdfGlobals } from './pdfGlobals';
+import { convertLegacyPpt, describeLegacyPptError } from './legacyPpt';
 import { inspectOle, sniff, type SniffKind } from './sniff';
 import { convertHtml } from './textFormats';
 import type { LocalConversionResult } from './types';
@@ -23,8 +24,8 @@ const HTML_DISGUISE_EXTENSIONS = ['xls', 'xlsx', 'doc', 'docx'];
 
 const LEGACY_DOC_MESSAGE =
   '옛 워드 형식(.doc)은 로컬 변환을 지원하지 않습니다. 워드에서 .docx 로 다시 저장한 뒤 변환해 주세요.';
-const LEGACY_PPT_MESSAGE =
-  '옛 파워포인트 형식(.ppt)은 로컬 변환을 지원하지 않습니다. 파워포인트에서 .pptx 로 다시 저장한 뒤 변환해 주세요.';
+/** 옛 오피스(97-2003) 확장자 — 속이 OLE2 통이면 무엇인지 먼저 알아본다 */
+const LEGACY_OLE_EXTENSIONS = ['doc', 'dot', 'ppt', 'pps', 'pot'];
 const ENCRYPTED_MESSAGE =
   '암호가 걸린 문서입니다. 원래 프로그램에서 암호를 풀고 다시 저장한 뒤 변환해 주세요.';
 
@@ -79,13 +80,63 @@ export async function convertLocally(
     };
   }
   // 옛 워드·파워포인트(.doc·.ppt) — 이름만 옛 형식이고 속은 새 형식(zip)이면 그대로 변환된다
-  if ((extension === 'doc' || extension === 'ppt') && kind === 'ole2') {
+  if (LEGACY_OLE_EXTENSIONS.includes(extension) && kind === 'ole2') {
     const content = inspectOle(bytes);
     if (content === 'encrypted') return { success: false, error: ENCRYPTED_MESSAGE, notes: [] };
     if (content === 'doc') return { success: false, error: LEGACY_DOC_MESSAGE, notes: [] };
-    if (content === 'ppt') return { success: false, error: LEGACY_PPT_MESSAGE, notes: [] };
+    if (content === 'ppt') return convertLegacyPptDocument(bytes, options);
   }
   return convertDocument(bytes, options, kind);
+}
+
+// ── 옛 파워포인트(.ppt) ─────────────────────────────────────────
+
+/** 옛 파워포인트를 새 형식(.pptx) 바이트로 바꾼 뒤 같은 길(kordoc)로 변환하고, 발표자 노트를 슬라이드마다 붙인다 */
+async function convertLegacyPptDocument(
+  bytes: ArrayBuffer,
+  options: LocalConvertOptions
+): Promise<LocalConversionResult> {
+  const status = options.onStatus ?? (() => undefined);
+  status('옛 파워포인트를 새 형식으로 바꾸는 중…');
+  let legacy: Awaited<ReturnType<typeof convertLegacyPpt>>;
+  try {
+    legacy = await convertLegacyPpt(bytes);
+  } catch (error) {
+    console.error('[A4P 문서 변환] 옛 파워포인트 변환 오류:', error);
+    return { success: false, error: describeLegacyPptError(error), notes: [] };
+  }
+  const result = await convertDocument(legacy.pptx, options, 'zip', legacy.notes);
+  if (result.success) {
+    result.metadata = { ...result.metadata, filetype: 'ppt' };
+    result.notes.push(
+      '옛 파워포인트(.ppt)를 새 형식으로 바꿔 변환했습니다. 애니메이션·링크는 옮겨지지 않습니다.'
+    );
+    if (legacy.warnings.length > 0) {
+      result.notes.push(`그림 일부(${legacy.warnings.length}건)는 옛 형식이라 옮기지 못했습니다.`);
+    }
+  }
+  return result;
+}
+
+/** 슬라이드별 마크다운 뒤에 발표자 노트를 붙인다(kordoc 이 새 형식 pptx 에서 내는 꼴과 같게) */
+function mergeSlideNotes(result: ParseSuccess, markdown: string, slideNotes: string[]): string {
+  const oneLine = (text: string) => text.replace(/\s*\n\s*/g, ' ').trim();
+  if (!slideNotes.some((note) => note.trim())) return markdown;
+  const pages = result.pages ?? [];
+  if (pages.length === slideNotes.length && pages.length > 0) {
+    return pages
+      .map((page, index) => {
+        const note = oneLine(slideNotes[index] ?? '');
+        return note ? `${page.markdown.trimEnd()}\n\n> 발표자 노트: ${note}` : page.markdown.trimEnd();
+      })
+      .filter((text) => text.trim())
+      .join('\n\n\n');
+  }
+  // 슬라이드 수가 맞지 않으면 끝에 모아 붙인다
+  const list = slideNotes
+    .map((note, index) => (note.trim() ? `- 슬라이드 ${index + 1}: ${oneLine(note)}` : ''))
+    .filter(Boolean);
+  return `${markdown.trimEnd()}\n\n## 발표자 노트\n\n${list.join('\n')}`;
 }
 
 // ── 문서(HWP·HWPX·PDF·DOCX·PPTX·XLSX) ─────────────────────────────
@@ -93,7 +144,8 @@ export async function convertLocally(
 async function convertDocument(
   bytes: ArrayBuffer,
   options: LocalConvertOptions,
-  kind: SniffKind
+  kind: SniffKind,
+  slideNotes?: string[]
 ): Promise<LocalConversionResult> {
   const status = options.onStatus ?? (() => undefined);
   const notes: string[] = [];
@@ -115,12 +167,14 @@ async function convertDocument(
       const content = inspectOle(bytes);
       if (content === 'encrypted') return { success: false, error: ENCRYPTED_MESSAGE, notes };
       if (content === 'doc') return { success: false, error: LEGACY_DOC_MESSAGE, notes };
-      if (content === 'ppt') return { success: false, error: LEGACY_PPT_MESSAGE, notes };
+      // 이름은 다른 형식인데 속이 옛 파워포인트인 파일
+      if (content === 'ppt') return convertLegacyPptDocument(bytes, options);
     }
     return { success: false, error: describeFailure(result), notes };
   }
 
   let markdown = result.markdown ?? '';
+  if (slideNotes && slideNotes.length > 0) markdown = mergeSlideNotes(result, markdown, slideNotes);
   let ocrPages = new Map<number, OcrPageResult>();
 
   if (result.fileType === 'pdf') {

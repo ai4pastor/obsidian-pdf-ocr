@@ -44,6 +44,10 @@ const CONVERTIBLE_EXTENSIONS = [
 /** 감시 폴더: 파일 크기를 재는 간격과, 다 들어왔다고 보기까지 기다리는 한도 */
 const WATCH_POLL_MS = 750;
 const WATCH_MAX_POLLS = 160; // 약 2분
+/** 크기가 이만큼 연속으로 같아야 다 들어온 것으로 본다(약 3초) */
+const WATCH_STABLE_POLLS = 3;
+/** 변환 뒤 이만큼 지나 파일이 더 커졌는지 다시 본다 — 복사가 중간에 오래 멈췄다 이어진 경우 */
+const WATCH_RECHECK_MS = 6000;
 
 export interface BatchItemResult {
   source: ConversionSource;
@@ -148,12 +152,44 @@ export default class Marker extends Plugin {
           );
           return;
         }
-        void this.convertFiles([current]);
+        return this.convertWatchedFile(current);
       })
+      .catch((error) => console.error('[A4P 문서 변환] 감시 폴더 변환 오류:', error))
       .finally(() => this.watchPending.delete(path));
   }
 
-  /** 파일 크기가 0 보다 크고 두 번 연속 같으면 다 들어온 것으로 본다 */
+  /**
+   * 감시 폴더 파일 변환. 복사가 중간에 몇 초 멈췄다 이어지면 덜 들어온 파일을 변환할 수 있으므로,
+   * 변환 뒤 잠시 있다가 파일이 더 커졌는지 보고, 커졌으면 다 들어오기를 기다려 다시 변환한다(노트는 덮어쓴다).
+   */
+  private async convertWatchedFile(file: TFile): Promise<void> {
+    const path = file.path;
+    const sizeOf = async (): Promise<number | null> => {
+      try {
+        return (await this.app.vault.adapter.stat(path))?.size ?? null;
+      } catch {
+        return null;
+      }
+    };
+    const sizeBefore = await sizeOf();
+    await this.convertFiles([file]);
+
+    await sleep(WATCH_RECHECK_MS);
+    const current = this.app.vault.getAbstractFileByPath(path);
+    if (!(current instanceof TFile)) return; // 원본 삭제 설정 등으로 이미 없음
+    const sizeAfter = await sizeOf();
+    if (sizeBefore === null || sizeAfter === null || sizeAfter === sizeBefore) return;
+    if (!(await this.waitUntilStable(path))) return;
+    const again = this.app.vault.getAbstractFileByPath(path);
+    if (!(again instanceof TFile)) return;
+    new Notice(`감시 폴더: ${again.name} 파일이 뒤늦게 더 들어와 다시 변환합니다`, 8000);
+    const source = sourceFromVaultFile(this.app, again);
+    await this.enqueue(() =>
+      this.convertSource(source, { overwriteExisting: true, openAfterConversion: false })
+    );
+  }
+
+  /** 파일 크기가 0 보다 크고 WATCH_STABLE_POLLS 번 연속 같으면 다 들어온 것으로 본다 */
   private async waitUntilStable(path: string): Promise<boolean> {
     let last = -1;
     let same = 0;
@@ -169,7 +205,7 @@ export default class Marker extends Plugin {
       }
       if (size > 0 && size === last) {
         same++;
-        if (same >= 2) return true;
+        if (same >= WATCH_STABLE_POLLS) return true;
       } else {
         same = 0;
       }
@@ -434,7 +470,7 @@ export default class Marker extends Plugin {
   /** 가져오기 창에 보여 줄 받는 형식 요약 */
   public supportedFormatSummary(): string {
     return (
-      '한글(hwp·hwpx) · PDF · 워드(docx) · 파워포인트(pptx) · 엑셀(xlsx·xls) · ' +
+      '한글(hwp·hwpx) · PDF · 워드(docx) · 파워포인트(pptx·ppt) · 엑셀(xlsx·xls) · ' +
       '글자 파일(txt·csv·html) · 그림(png·jpg·webp·heic 등, 글자 인식)'
     );
   }
@@ -463,6 +499,8 @@ export default class Marker extends Plugin {
       xlsx: '엑셀(XLSX)을 MD로 변환',
       xls: '엑셀(XLS)을 MD로 변환',
       ppt: 'PPT를 MD로 변환',
+      pps: 'PPT 쇼를 MD로 변환',
+      pot: 'PPT 서식을 MD로 변환',
       doc: 'DOC를 MD로 변환',
       txt: '텍스트(TXT)를 MD로 변환',
       csv: '표(CSV)를 MD로 변환',

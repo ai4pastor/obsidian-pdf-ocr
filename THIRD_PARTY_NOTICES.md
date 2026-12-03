@@ -8,7 +8,8 @@
 | [kordoc](https://github.com/chrisryugj/kordoc) | 4.24.70 | MIT | HWP·HWPX·PDF·DOCX·PPTX·XLSX → 마크다운 변환 엔진 |
 | [PDF.js (pdfjs-dist)](https://github.com/mozilla/pdf.js) | 4.10.38 | Apache-2.0 | PDF 읽기·쪽 그리기 |
 | Adobe CMap 자료 (pdfjs-dist/cmaps 의 한국어 CMap) | — | BSD-3-Clause | 한글 PDF 글자 해석 |
-| [cfb](https://github.com/SheetJS/js-cfb) | 1.2.2 | Apache-2.0 | HWP 5 파일 컨테이너 읽기 |
+| [IeumOffice](https://github.com/pblsketch/ieumoffice) `ppt2pptx` · `compound-file` (GenOffice 기반) | e985f720f443 | Apache-2.0 | 옛 파워포인트(.ppt) → .pptx 변환 |
+| [cfb](https://github.com/SheetJS/js-cfb) | 1.2.2 | Apache-2.0 | HWP 5·옛 오피스 파일 컨테이너 읽기 |
 | [JSZip](https://github.com/Stuk/jszip) | 3.10.2 | MIT (MIT OR GPL-3.0 중 MIT 선택) | HWPX·DOCX·PPTX·XLSX 압축 읽기 |
 | [markdown-it](https://github.com/markdown-it/markdown-it) · linkify-it · mdurl · uc.micro | 14.3.3 등 | MIT | 마크다운 처리 |
 | [punycode.js](https://github.com/mathiasbynens/punycode.js) | 2.3.1 | MIT | markdown-it 의존 |
@@ -20,6 +21,33 @@
 이 플러그인은 [L3-N0X/obsidian-marker](https://github.com/L3-N0X/obsidian-marker)(MIT)를 바탕으로 만들었습니다. 전체 라이선스는 `LICENSE` 파일을 보세요.
 
 Apache-2.0 전문: https://www.apache.org/licenses/LICENSE-2.0 · MIT: https://opensource.org/licenses/MIT
+
+## IeumOffice · GenOffice (Apache-2.0)
+
+`src/vendor/ieumoffice/` 의 소스는 IeumOffice(https://github.com/pblsketch/ieumoffice, 커밋 `e985f720f443`)의
+`packages/ppt2pptx` 와 `packages/compound-file` 에서 가져왔습니다. IeumOffice 는 GenOffice(https://github.com/genspark-ai/genoffice)를
+고쳐 만든 프로그램이며, 둘 다 Apache License 2.0 으로 배포됩니다.
+
+```
+GenOffice
+Copyright 2026 Mainfunc, Inc.
+
+This product includes software developed at Mainfunc, Inc.
+
+IeumOffice (https://github.com/pblsketch/ieumoffice) is a modified version of
+GenOffice (https://github.com/genspark-ai/genoffice). Files of the original work
+have been changed, added and removed by the IeumOffice contributors. The
+modifications are licensed under the Apache License, Version 2.0, like the
+original work.
+```
+
+이 플러그인에 넣으면서 고친 곳(파일마다 머리 주석과 「A4P:」 주석으로 표시):
+
+- import 경로를 이 레포 구조에 맞춤(`@genoffice/compound-file` → 상대 경로)
+- 압축을 풀 때 풀린 크기 상한을 둠(`escher.ts`, `metro.ts`)
+
+발표자 노트 읽기(`src/local/legacyPpt.ts`)는 이 플러그인에서 새로 쓴 코드입니다.
+이 플러그인은 IeumOffice·GenOffice·Mainfunc, Inc. 와 제휴하거나 보증을 받은 관계가 아니며, 그 이름은 출처를 밝히는 데에만 씁니다.
 
 ## Adobe CMap 자료 (BSD-3-Clause)
 
