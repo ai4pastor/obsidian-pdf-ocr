@@ -26,6 +26,7 @@
 	"dependencies": {
 		"@mistralai/mistralai": "^1.5.2",
 		"cfb": "1.2.2",
+		"fast-xml-parser": "5.12.1",
 		"jszip": "3.10.2",
 		"kordoc": "4.24.70",
 		"pdfjs-dist": "4.10.38"

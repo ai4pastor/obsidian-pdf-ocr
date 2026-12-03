@@ -6,6 +6,7 @@ import { PdfPageRenderer, imageFileToOcrImages } from './imaging';
 import { convertImageWithMacSips, getOcrSupport, recognizePngs } from './ocr';
 import { linesToMarkdown } from './ocr/layout';
 import { withPdfGlobals } from './pdfGlobals';
+import { convertLegacyDoc, describeLegacyDocError } from './legacyDoc';
 import { convertLegacyPpt, describeLegacyPptError } from './legacyPpt';
 import { inspectOle, sniff, type SniffKind } from './sniff';
 import { convertHtml } from './textFormats';
@@ -22,8 +23,6 @@ const IMAGE_KINDS: SniffKind[] = ['png', 'jpeg', 'gif', 'webp', 'bmp', 'avif', '
 /** 이름은 오피스 문서인데 속은 웹 문서(HTML)인 파일이 흔한 확장자 — 관공서·학교 사이트의 "엑셀 내려받기" 등 */
 const HTML_DISGUISE_EXTENSIONS = ['xls', 'xlsx', 'doc', 'docx'];
 
-const LEGACY_DOC_MESSAGE =
-  '옛 워드 형식(.doc)은 로컬 변환을 지원하지 않습니다. 워드에서 .docx 로 다시 저장한 뒤 변환해 주세요.';
 /** 옛 오피스(97-2003) 확장자 — 속이 OLE2 통이면 무엇인지 먼저 알아본다 */
 const LEGACY_OLE_EXTENSIONS = ['doc', 'dot', 'ppt', 'pps', 'pot'];
 const ENCRYPTED_MESSAGE =
@@ -83,10 +82,34 @@ export async function convertLocally(
   if (LEGACY_OLE_EXTENSIONS.includes(extension) && kind === 'ole2') {
     const content = inspectOle(bytes);
     if (content === 'encrypted') return { success: false, error: ENCRYPTED_MESSAGE, notes: [] };
-    if (content === 'doc') return { success: false, error: LEGACY_DOC_MESSAGE, notes: [] };
+    if (content === 'doc') return convertLegacyDocDocument(bytes, options);
     if (content === 'ppt') return convertLegacyPptDocument(bytes, options);
   }
   return convertDocument(bytes, options, kind);
+}
+
+// ── 옛 워드(.doc) ───────────────────────────────────────────────
+
+/** 옛 워드를 새 형식(.docx) 바이트로 바꾼 뒤 같은 길(kordoc)로 변환한다 */
+async function convertLegacyDocDocument(
+  bytes: ArrayBuffer,
+  options: LocalConvertOptions
+): Promise<LocalConversionResult> {
+  const status = options.onStatus ?? (() => undefined);
+  status('옛 워드 문서를 새 형식으로 바꾸는 중…');
+  let legacy: Awaited<ReturnType<typeof convertLegacyDoc>>;
+  try {
+    legacy = await convertLegacyDoc(bytes);
+  } catch (error) {
+    console.error('[A4P 문서 변환] 옛 워드 변환 오류:', error);
+    return { success: false, error: describeLegacyDocError(error), notes: [] };
+  }
+  const result = await convertDocument(legacy.docx, options, 'zip');
+  if (result.success) {
+    result.metadata = { ...result.metadata, filetype: 'doc' };
+    result.notes.push('옛 워드(.doc)를 새 형식으로 바꿔 변환했습니다.');
+  }
+  return result;
 }
 
 // ── 옛 파워포인트(.ppt) ─────────────────────────────────────────
@@ -166,8 +189,8 @@ async function convertDocument(
     if (kind === 'ole2' && result.code !== 'ENCRYPTED' && result.code !== 'DRM_PROTECTED') {
       const content = inspectOle(bytes);
       if (content === 'encrypted') return { success: false, error: ENCRYPTED_MESSAGE, notes };
-      if (content === 'doc') return { success: false, error: LEGACY_DOC_MESSAGE, notes };
-      // 이름은 다른 형식인데 속이 옛 파워포인트인 파일
+      // 이름은 다른 형식인데 속이 옛 워드·옛 파워포인트인 파일
+      if (content === 'doc') return convertLegacyDocDocument(bytes, options);
       if (content === 'ppt') return convertLegacyPptDocument(bytes, options);
     }
     return { success: false, error: describeFailure(result), notes };
@@ -208,6 +231,15 @@ async function convertDocument(
         }
       }
     }
+  }
+
+  if (!markdown.trim()) {
+    // 글도 그림도 없으면 빈 노트를 만들지 않고 까닭을 알린다
+    return {
+      success: false,
+      error: notes.length > 0 ? `문서에서 글을 찾지 못했습니다. ${notes.join(' ')}` : '문서에서 글을 찾지 못했습니다.',
+      notes: [],
+    };
   }
 
   // 마크다운에서 실제로 가리키는 그림만 저장한다

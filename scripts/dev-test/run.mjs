@@ -173,7 +173,7 @@ function makeSamples() {
 			manifest.push({ file: '이름만 옛 형식.doc', expect: 'ok', includes: ['옛 워드 문서 시험'] });
 		}
 		if (convert('doc', '진짜 옛 워드.doc')) {
-			manifest.push({ file: '진짜 옛 워드.doc', expect: 'failed', errorIncludes: '옛 워드 형식' });
+			manifest.push({ file: '진짜 옛 워드.doc', expect: 'ok', includes: ['옛 워드 문서 시험', '둘째 줄입니다'], noteIncludes: '옛 워드(.doc)를 새 형식으로 바꿔' });
 		}
 		if (convert('rtf', '서식 있는 글.rtf')) {
 			manifest.push({ file: '서식 있는 글.rtf', expect: 'unsupported' });

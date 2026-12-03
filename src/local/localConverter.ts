@@ -40,11 +40,10 @@ export const LOCAL_IMAGE_EXTENSIONS = [
 /** 글자 파일 — 무거운 엔진 없이 변환 */
 export const LOCAL_TEXT_EXTENSIONS = TEXT_EXTENSIONS;
 /**
- * 옛 오피스 형식(97-2003).
- * - 파워포인트(ppt·pps·pot): 새 형식으로 바꿔 변환한다(0.10.0, 이음오피스 ppt2pptx 이식)
- * - 워드(doc): 아직 로컬 변환 불가(다시 저장 안내). 이름만 옛 형식이고 속이 새 형식이면 변환된다
+ * 옛 오피스 형식(97-2003) — 새 형식으로 바꿔 변환한다(0.10.0, 이음오피스 doc2docx·ppt2pptx 이식).
+ * 이름만 옛 형식이고 속이 새 형식(zip)이면 그대로 변환된다.
  */
-export const LEGACY_OFFICE_EXTENSIONS = ['doc', 'ppt', 'pps', 'pot'];
+export const LEGACY_OFFICE_EXTENSIONS = ['doc', 'dot', 'ppt', 'pps', 'pot'];
 /** 이보다 큰 파일은 변환 전에 "시간이 걸린다"고 알린다 */
 const LARGE_FILE_MB = 30;
 /** 이보다 큰 파일은 변환하지 않는다 — 옵시디언이 멈추거나 메모리가 모자랄 수 있다 */

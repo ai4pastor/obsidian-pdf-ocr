@@ -19,8 +19,8 @@
 | 웹 문서 `.html` `.htm` | 로컬 | 제목·목록·링크·표(합친 칸 포함)를 살림. 문서 안에 든 그림은 꺼내 넣음 |
 | 그림 `.png` `.jpg` `.jpeg` `.webp` `.gif` `.bmp` | 로컬 OCR | 사진·스캔 이미지의 글자를 읽고, 원본 그림(가볍게 줄인 것)을 글 위에 함께 넣음 |
 | 그림 `.heic` `.heif` `.tif` `.tiff` | 로컬 OCR (**맥만**) | 아이폰 사진(HEIC)·스캔 TIFF. 윈도우에서는 JPG·PNG로 바꿔서 넣어 주세요 |
+| 옛 워드 `.doc` `.dot` | 로컬 | 새 형식으로 바꿔 변환합니다(표·그림·각주 포함). 워드 97 이전의 아주 오래된 문서는 안 됩니다 |
 | 옛 파워포인트 `.ppt` `.pps` `.pot` | 로컬 | 새 형식으로 바꿔 변환합니다. **발표자 노트**도 가져오고, 애니메이션·링크는 빠집니다 |
-| 옛 워드 `.doc` | Mistral 전용 | 로컬로는 안 됩니다 — 워드에서 `.docx`로 다시 저장해 주세요 |
 
 확장자와 실제 내용이 다른 파일도 내용을 보고 알맞게 변환합니다 — 예: 관공서·학교 사이트에서 "엑셀 내려받기"로 받은 `.xls`가 실은 웹 문서(HTML)인 경우, 이름만 `.doc`이고 속은 `.docx`인 경우.
 
@@ -97,5 +97,5 @@ PDF 안에 글자층이 없는 쪽(스캔한 쪽)이 있거나 그림 파일을 
 
 - AI4Pastor (`ai4pastor`) — [L3-N0X/obsidian-marker](https://github.com/L3-N0X/obsidian-marker)(MIT)를 바탕으로 만들었습니다.
 - 문서 변환 엔진: [kordoc](https://github.com/chrisryugj/kordoc) (MIT) · PDF 처리: [PDF.js](https://github.com/mozilla/pdf.js) (Apache-2.0)
-- 옛 파워포인트(.ppt) 변환: [이음오피스(IeumOffice)](https://github.com/pblsketch/ieumoffice)의 `ppt2pptx` (Apache-2.0, GenOffice 기반)
+- 옛 워드(.doc)·옛 파워포인트(.ppt) 변환: [이음오피스(IeumOffice)](https://github.com/pblsketch/ieumoffice)의 `doc2docx`·`ppt2pptx` (Apache-2.0, GenOffice 기반)
 - 함께 묶인 오픈소스의 라이선스는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 보세요.

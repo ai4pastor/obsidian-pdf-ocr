@@ -225,7 +225,7 @@ export class MarkerSettingTab extends PluginSettingTab {
 
     containerEl.createEl('p', {
       text:
-        '옛 워드(.doc)는 로컬로 변환할 수 없습니다 — 워드에서 .docx로 다시 저장해 주세요(옛 파워포인트 .ppt는 변환됩니다). ' +
+        '옛 워드·파워포인트(.doc·.ppt)도 이 컴퓨터에서 변환합니다(애니메이션 등 일부는 빠집니다). ' +
         '볼트 밖(바탕화면·다운로드 폴더 등)의 파일은 왼쪽 리본의 「컴퓨터에서 가져와 변환」이나 폴더 우클릭 메뉴로 바로 넣을 수 있습니다.',
       attr: { style: 'color: var(--text-muted); font-size: 0.9em;' },
     });
