@@ -243,7 +243,7 @@ function convertPlainText(buffer: ArrayBuffer): LocalConversionResult {
 
 // ── 웹 문서(html) ──────────────────────────────────────────────
 
-const IMAGE_EXTENSION_BY_MIME: Record<string, string> = {
+export const IMAGE_EXTENSION_BY_MIME: Record<string, string> = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
   'image/jpg': 'jpg',
@@ -296,38 +296,84 @@ function tableToRows(table: HTMLTableElement): string[][] {
     .filter((cells) => cells.some((value) => value !== ''));
 }
 
+/** 여러 HTML 조각(전자책의 장들)을 한 노트로 모을 때 함께 쓰는 상태 */
+export interface HtmlContext {
+  images: Record<string, Uint8Array>;
+  notes: string[];
+  /** 지금까지 꺼낸 그림 수(파일 이름 번호) */
+  imageIndex: number;
+  /** 넣지 못한 그림 수 */
+  droppedImages: number;
+  /** 문서가 가리키는 그림(상대 경로)을 찾아 주는 함수 — 전자책처럼 그림이 같은 묶음 안에 있을 때 */
+  resolveImage?: (src: string) => { data: Uint8Array; extension: string } | null;
+}
+
+export function newHtmlContext(resolveImage?: HtmlContext['resolveImage']): HtmlContext {
+  return { images: {}, notes: [], imageIndex: 0, droppedImages: 0, resolveImage };
+}
+
 /**
- * HTML → 마크다운.
+ * HTML 글 → 마크다운.
  * - 브라우저의 DOMParser 로 읽는다(스크립트는 실행되지 않고 그림도 내려받지 않는다).
  * - 자료 표(안에 다른 표가 없는 표)는 합친 칸을 풀어 마크다운 표로 직접 만든다.
- * - 문서 안에 든 그림(data:)은 파일로 꺼내고, 컴퓨터 경로를 가리키는 그림은 뺀다.
+ * - 문서 안에 든 그림(data:)이나 resolveImage 가 찾아 준 그림은 파일로 꺼내고, 나머지 컴퓨터 경로 그림은 뺀다.
+ * - 웹 주소가 아닌 링크(다른 장·파일 안 위치)는 눌러도 갈 곳이 없으므로 글만 남긴다.
  */
-export function convertHtml(buffer: ArrayBuffer, extensionLabel = 'html'): LocalConversionResult {
-  const notes: string[] = [];
-  const decoded = decodeText(buffer, declaredHtmlCharset(buffer));
-  if (decoded.lossy) notes.push(LOSSY_NOTE);
+export function htmlStringToMarkdown(html: string, context: HtmlContext): string {
+  return htmlDocumentToMarkdown(new DOMParser().parseFromString(html, 'text/html'), context);
+}
 
-  const doc = new DOMParser().parseFromString(decoded.text, 'text/html');
+/**
+ * XHTML(전자책의 장) → 마크다운. XHTML 은 `<title/>`·`<a id="x"/>` 처럼 닫는 꼬리표 없이 끝나는 요소가 흔해서
+ * HTML 로 읽으면 그 뒤 본문이 통째로 삼켜진다. 먼저 XML 로 엄격하게 읽어 HTML 문서로 옮기고, XML 로 못 읽으면 HTML 로 읽는다.
+ */
+export function xhtmlStringToMarkdown(xhtml: string, context: HtmlContext): string {
+  try {
+    const xml = new DOMParser().parseFromString(xhtml, 'application/xhtml+xml');
+    const body = xml.getElementsByTagName('body')[0];
+    if (body && xml.getElementsByTagName('parsererror').length === 0) {
+      const doc = document.implementation.createHTMLDocument('');
+      for (const child of Array.from(body.childNodes)) {
+        doc.body.appendChild(doc.importNode(child, true));
+      }
+      return htmlDocumentToMarkdown(doc, context);
+    }
+  } catch {
+    // 아래에서 HTML 로 읽는다
+  }
+  return htmlStringToMarkdown(xhtml, context);
+}
+
+function htmlDocumentToMarkdown(doc: Document, context: HtmlContext): string {
   doc
     .querySelectorAll('script, style, noscript, iframe, object, embed, link, meta, template, title')
     .forEach((el) => el.remove());
 
   // 그림
-  const images: Record<string, Uint8Array> = {};
-  let droppedImages = 0;
-  let imageIndex = 0;
-  doc.querySelectorAll('img').forEach((img) => {
-    const src = (img.getAttribute('src') || '').trim();
+  doc.querySelectorAll('img, image').forEach((img) => {
+    const src = (
+      img.getAttribute('src') ||
+      img.getAttribute('xlink:href') ||
+      img.getAttribute('href') ||
+      ''
+    ).trim();
+    const store = (data: Uint8Array, extension: string) => {
+      context.imageIndex++;
+      const filename = `img-${context.imageIndex}.${extension}`;
+      context.images[filename] = data;
+      const replacement = doc.createElement('img');
+      replacement.setAttribute('src', filename);
+      replacement.setAttribute('alt', filename);
+      // svg 안의 <image> 는 통째로 그림 하나로 바꾼다
+      const host = img.tagName.toLowerCase() === 'image' ? img.closest('svg') ?? img : img;
+      host.replaceWith(replacement);
+    };
     const data = src.match(/^data:([\w/+.-]+);base64,(.+)$/is);
     if (data) {
       const ext = IMAGE_EXTENSION_BY_MIME[data[1].toLowerCase()];
       if (ext) {
         try {
-          imageIndex++;
-          const filename = `img-${imageIndex}.${ext}`;
-          images[filename] = base64ToBytes(data[2]);
-          img.setAttribute('src', filename);
-          img.setAttribute('alt', filename);
+          store(base64ToBytes(data[2]), ext);
           return;
         } catch {
           // 아래에서 뺀다
@@ -335,13 +381,25 @@ export function convertHtml(buffer: ArrayBuffer, extensionLabel = 'html'): Local
       }
     } else if (/^https?:\/\//i.test(src)) {
       return; // 웹 그림은 주소 그대로 둔다
+    } else if (src && context.resolveImage) {
+      const found = context.resolveImage(src);
+      if (found) {
+        store(found.data, found.extension);
+        return;
+      }
     }
-    droppedImages++;
+    context.droppedImages++;
     img.remove();
   });
-  if (droppedImages > 0) {
-    notes.push(`그림 ${droppedImages}개는 파일 안에 들어 있지 않아 넣지 못했습니다.`);
-  }
+
+  // 갈 곳 없는 링크는 글만 남긴다
+  doc.querySelectorAll('a').forEach((link) => {
+    const href = (link.getAttribute('href') || '').trim();
+    if (/^(https?:|mailto:)/i.test(href)) return;
+    const span = doc.createElement('span');
+    while (link.firstChild) span.appendChild(link.firstChild);
+    link.replaceWith(span);
+  });
 
   // 자료 표 → 자리표시 글로 바꿔 두었다가 뒤에 마크다운 표로 되돌린다
   const tables: string[] = [];
@@ -349,7 +407,7 @@ export function convertHtml(buffer: ArrayBuffer, extensionLabel = 'html'): Local
     (table) => !table.querySelector('table')
   );
   for (const table of dataTables) {
-    const rows = limitRows(tableToRows(table as HTMLTableElement), notes);
+    const rows = limitRows(tableToRows(table as HTMLTableElement), context.notes);
     if (rows.length === 0) {
       table.remove();
       continue;
@@ -381,17 +439,27 @@ export function convertHtml(buffer: ArrayBuffer, extensionLabel = 'html'): Local
   tables.forEach((tableMarkdown, index) => {
     markdown = markdown.replace(`A4PTABLEPLACEHOLDER${index}END`, () => `\n${tableMarkdown}\n`);
   });
-  markdown = markdown.replace(/\n{3,}/g, '\n\n').trim();
+  return markdown.replace(/\n{3,}/g, '\n\n').trim();
+}
 
+/** 웹 문서 파일(.html) 하나 → 마크다운 */
+export function convertHtml(buffer: ArrayBuffer, extensionLabel = 'html'): LocalConversionResult {
+  const decoded = decodeText(buffer, declaredHtmlCharset(buffer));
+  const context = newHtmlContext();
+  if (decoded.lossy) context.notes.push(LOSSY_NOTE);
+  const markdown = htmlStringToMarkdown(decoded.text, context);
+  if (context.droppedImages > 0) {
+    context.notes.push(`그림 ${context.droppedImages}개는 파일 안에 들어 있지 않아 넣지 못했습니다.`);
+  }
   if (!markdown) {
-    return { success: false, error: '문서에서 글을 찾지 못했습니다.', notes };
+    return { success: false, error: '문서에서 글을 찾지 못했습니다.', notes: context.notes };
   }
   return {
     success: true,
     markdown: markdown + '\n',
-    images,
+    images: context.images,
     metadata: { filetype: extensionLabel, processor: `a4p-html (${decoded.encoding})` },
-    notes,
+    notes: context.notes,
   };
 }
 

@@ -32,6 +32,8 @@ export const LOCAL_DOCUMENT_EXTENSIONS = [
   'pptx', 'pptm', 'ppsx', 'ppsm', 'potx', 'potm',
   // 엑셀
   'xlsx', 'xlsm', 'xltx', 'xltm', 'xls',
+  // 전자책 · 오픈 문서 · 서식 있는 글 (0.10.0, 직접 작성한 변환기 — src/local/formats/)
+  'epub', 'odt', 'ott', 'rtf',
 ];
 /** 그림(OCR) — heic·heif·tif·tiff 는 맥에서만 */
 export const LOCAL_IMAGE_EXTENSIONS = [

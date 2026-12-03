@@ -471,7 +471,7 @@ export default class Marker extends Plugin {
   public supportedFormatSummary(): string {
     return (
       '한글(hwp·hwpx) · PDF · 워드(docx·doc) · 파워포인트(pptx·ppt) · 엑셀(xlsx·xls) · ' +
-      '글자 파일(txt·csv·html) · 그림(png·jpg·webp·heic 등, 글자 인식)'
+      '전자책(epub) · odt · rtf · 글자 파일(txt·csv·html) · 그림(png·jpg·webp·heic 등, 글자 인식)'
     );
   }
 
@@ -503,6 +503,10 @@ export default class Marker extends Plugin {
       pot: 'PPT 서식을 MD로 변환',
       doc: 'DOC를 MD로 변환',
       dot: '워드 서식(DOT)을 MD로 변환',
+      epub: '전자책(EPUB)을 MD로 변환',
+      odt: '오픈 문서(ODT)를 MD로 변환',
+      ott: '오픈 문서(ODT)를 MD로 변환',
+      rtf: 'RTF를 MD로 변환',
       txt: '텍스트(TXT)를 MD로 변환',
       csv: '표(CSV)를 MD로 변환',
       tsv: '표(TSV)를 MD로 변환',

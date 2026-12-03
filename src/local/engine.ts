@@ -2,6 +2,10 @@
 import { parse, VERSION as KORDOC_VERSION } from 'kordoc';
 import type { ParseFailure, ParseSuccess } from 'kordoc';
 import type { MarkerSettings } from '../settings';
+import { convertEpub } from './formats/epub';
+import { convertOdt } from './formats/odt';
+import { convertRtf } from './formats/rtf';
+import { archiveMimetype } from './formats/zipUtil';
 import { PdfPageRenderer, imageFileToOcrImages } from './imaging';
 import { convertImageWithMacSips, getOcrSupport, recognizePngs } from './ocr';
 import { linesToMarkdown } from './ocr/layout';
@@ -72,11 +76,34 @@ export async function convertLocally(
     return result;
   }
   if (kind === 'rtf') {
-    return {
-      success: false,
-      error: 'RTF 형식은 지원하지 않습니다. 워드에서 .docx 로 다시 저장한 뒤 변환해 주세요.',
-      notes: [],
-    };
+    const result = convertRtf(bytes);
+    if (result.success && extension !== 'rtf') {
+      result.notes.push(`이름은 .${extension} 이지만 속은 RTF 문서여서 그 내용으로 변환했습니다.`);
+    }
+    return result;
+  }
+  // 압축 묶음 가운데 전자책(epub)·오픈 문서(odt) — kordoc 은 이 둘을 한글(hwpx)로 잘못 알아본다
+  if (kind === 'zip') {
+    const mimetype = archiveMimetype(bytes);
+    const withImages = options.settings.extractContent !== 'text';
+    if (mimetype.startsWith('application/epub') || (extension === 'epub' && !mimetype)) {
+      return convertEpub(bytes, { withImages, onStatus: options.onStatus });
+    }
+    // 글 문서 계열(text · text-template · text-web · text-master)
+    if (
+      mimetype.startsWith('application/vnd.oasis.opendocument.text') ||
+      (['odt', 'ott'].includes(extension) && !mimetype)
+    ) {
+      return convertOdt(bytes, { withImages });
+    }
+    if (mimetype.startsWith('application/vnd.oasis.opendocument')) {
+      return {
+        success: false,
+        error:
+          '오픈 문서의 표 계산·발표 형식은 지원하지 않습니다. 엑셀(.xlsx)·파워포인트(.pptx)로 저장한 뒤 변환해 주세요.',
+        notes: [],
+      };
+    }
   }
   // 옛 워드·파워포인트(.doc·.ppt) — 이름만 옛 형식이고 속은 새 형식(zip)이면 그대로 변환된다
   if (LEGACY_OLE_EXTENSIONS.includes(extension) && kind === 'ole2') {

@@ -16,7 +16,10 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+
+const JSZip = createRequire(import.meta.url)('jszip');
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '..', '..');
@@ -97,7 +100,7 @@ function tryRun(label, tool, toolArgs, producedFile) {
 	}
 }
 
-function makeSamples() {
+async function makeSamples() {
 	// EUC-KR 로 저장한 글 — Node 에는 EUC-KR 인코더가 없어 미리 만든 바이트를 쓴다
 	const eucTxt =
 		'wdbAzyC/ubnoILGksO0NCg0KMS4gvPa/5CCx4rW1yLi0wiDA+rPhIDe9w8DUtM+02S4NCjIuIL/kx9G6ucC9IDPA5SAxNsD9wLsgx9SysiDA0L3AtM+02S4NCg==';
@@ -156,6 +159,35 @@ function makeSamples() {
 	add('빈 파일.pdf', '', 'failed', { errorIncludes: '빈 파일' });
 	add('압축.bin', Buffer.concat([Buffer.from('PK\x05\x06'), Buffer.alloc(18)]), 'unsupported');
 
+	// ── 전자책(EPUB) — 직접 만든다 ──
+	{
+		const zip = new JSZip();
+		zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' });
+		zip.file(
+			'META-INF/container.xml',
+			'<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>'
+		);
+		zip.file(
+			'OEBPS/content.opf',
+			`<?xml version="1.0" encoding="UTF-8"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>시험용 전자책</dc:title><dc:creator>A4P</dc:creator></metadata><manifest><item id="c2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/><item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/><item id="pic" href="images/pic.png" media-type="image/png"/></manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>`
+		);
+		// <title/>·<a id="…"/> 처럼 닫는 꼬리표 없이 끝나는 요소 — HTML 로 읽으면 본문이 삼켜진다
+		zip.file(
+			'OEBPS/text/ch1.xhtml',
+			`<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title/></head><body><a id="top"/><h1>첫째 장 은혜의 시작</h1><p>첫째 장 본문입니다. <a href="ch2.xhtml#next">다음 장으로</a></p><p><img src="../images/pic.png" alt="그림"/></p></body></html>`
+		);
+		zip.file(
+			'OEBPS/text/ch2.xhtml',
+			`<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>둘째</title></head><body><h1 id="next">둘째 장 믿음의 걸음</h1><p>둘째 장 본문입니다.</p></body></html>`
+		);
+		zip.file('OEBPS/images/pic.png', Buffer.from(pixel, 'base64'));
+		const epubBytes = await zip.generateAsync({ type: 'nodebuffer' });
+		add('시험용 전자책.epub', epubBytes, 'ok', {
+			includes: ['# 첫째 장 은혜의 시작', '첫째 장 본문입니다', '다음 장으로', '# 둘째 장 믿음의 걸음', 'img-1.png'],
+			excludes: ['ch2.xhtml'],
+		});
+	}
+
 	// ── 맥 내장 textutil: 워드 계열 ──
 	const plain = path.join(samples, '_원문.txt');
 	fs.writeFileSync(plain, '옛 워드 문서 시험\n둘째 줄입니다.\n');
@@ -176,10 +208,13 @@ function makeSamples() {
 			manifest.push({ file: '진짜 옛 워드.doc', expect: 'ok', includes: ['옛 워드 문서 시험', '둘째 줄입니다'], noteIncludes: '옛 워드(.doc)를 새 형식으로 바꿔' });
 		}
 		if (convert('rtf', '서식 있는 글.rtf')) {
-			manifest.push({ file: '서식 있는 글.rtf', expect: 'unsupported' });
+			manifest.push({ file: '서식 있는 글.rtf', expect: 'ok', includes: ['옛 워드 문서 시험', '둘째 줄입니다'] });
+			// 이름만 .doc 인 RTF — 내용을 보고 RTF 로 변환해야 한다
+			fs.copyFileSync(path.join(samples, '서식 있는 글.rtf'), path.join(samples, '이름만 워드인 RTF.doc'));
+			manifest.push({ file: '이름만 워드인 RTF.doc', expect: 'ok', includes: ['옛 워드 문서 시험'], noteIncludes: '속은 RTF 문서' });
 		}
 		if (convert('odt', '오픈 문서.odt')) {
-			manifest.push({ file: '오픈 문서.odt', expect: 'unsupported' });
+			manifest.push({ file: '오픈 문서.odt', expect: 'ok', includes: ['옛 워드 문서 시험', '둘째 줄입니다'] });
 		}
 	} else {
 		skipped.push('워드 계열(docx·doc·rtf·odt) — textutil 이 없음(맥 전용)');
@@ -212,6 +247,19 @@ function makeSamples() {
 			manifest.push({ file: '옛 쇼.pps', expect: 'ok', includes: ['수련회 발표 자료'] });
 		}
 		fs.rmSync(path.join(samples, '옛 발표 자료.pptx'), { force: true });
+		// 제목·굵은 글·목록·표가 든 오픈 문서(ODT) — 리브레오피스가 쓰는 꼴(한글 전용 굵기 속성, 꾸밈으로 지정된 제목)
+		fs.writeFileSync(
+			path.join(samples, '예배 순서.html'),
+			'<html><head><meta charset="utf-8"></head><body><h1>주일 예배 순서</h1><p>본문은 <b>로마서 8장 28절</b>입니다.</p><ul><li>찬송 301장</li><li>대표 기도</li></ul><table border="1"><tr><th>순서</th><th>담당</th></tr><tr><td>사회</td><td>이 목사</td></tr></table></body></html>'
+		);
+		if (convert('odt:writer8', '예배 순서.html', '예배 순서.odt')) {
+			manifest.push({
+				file: '예배 순서.odt',
+				expect: 'ok',
+				includes: ['# 주일 예배 순서', '**[[롬8_28]]**', '- 찬송 301장', '| 사회 | 이 목사 |'],
+			});
+		}
+		fs.rmSync(path.join(samples, '예배 순서.html'), { force: true });
 		fs.writeFileSync(path.join(samples, '헌금 장부.csv'), '월,금액\n1월,1200\n2월,980\n');
 		if (convert('xlsx', '헌금 장부.csv', '헌금 장부.xlsx')) {
 			manifest.push({ file: '헌금 장부.xlsx', expect: 'ok', includes: ['1월', '1200'] });
@@ -255,7 +303,7 @@ function makeSamples() {
 
 async function main() {
 	console.log(`볼트: ${vault}`);
-	makeSamples();
+	await makeSamples();
 	console.log(`시험 자료: ${samples} (${manifest.length}개)`);
 	for (const note of skipped) console.log(`  건너뜀 — ${note}`);
 
