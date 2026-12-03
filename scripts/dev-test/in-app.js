@@ -93,6 +93,14 @@
     if (!p) throw new Error('플러그인이 켜져 있지 않습니다');
     const manifest = JSON.parse(fs.readFileSync(path.join(samples, 'manifest.json'), 'utf8'));
     Object.assign(p.settings, TEST_SETTINGS);
+    // 설정 창이 열려 있으면 닫는다 — 새 옵시디언은 설정을 따로 뜨는 창으로 열고,
+    // 그 창에 초점이 있으면 플러그인의 창(모달)이 그쪽에 떠서 시험이 찾지 못한다
+    try {
+      app.setting?.close?.();
+    } catch (e) {
+      // 무시
+    }
+    await nsleep(300);
     await closeModals();
 
     // 이전 시험 폴더는 휴지통으로 보내고 새로 만든다
@@ -870,7 +878,8 @@
         const summary = modal.querySelector('.a4p-import-summary')?.textContent || '';
         check(G, '끝까지 변환된다', finished && summary.includes('성공 5개'), summary);
         const merged = (await readNote(`${DIR}/주일 사진 묶음.md`)) || '';
-        const order = ['감사', '회개', '축복'].map((word) => merged.indexOf(word));
+        // 윈도우 내장 OCR 은 굵은 글씨의 「사」를 「지」로 읽기도 해(감사 → 감지) 두 엔진이 모두 바로 읽는 낱말로 차례를 본다
+        const order = ['찬송', '기도', '선언'].map((word) => merged.indexOf(word));
         check(G, '사진의 글을 이름순(1·2·10)으로 한 노트에 잇는다', order.every((at) => at >= 0) && order[0] < order[1] && order[1] < order[2], `위치 ${order.join(', ')}`);
         const links = await brokenImageLinks(`${DIR}/주일 사진 묶음.md`);
         check(G, '사진마다 원본 그림을 넣는다(글자 없는 사진은 그림만)', links.total === 4 && links.broken.length === 0 && exists(`${DIR}/주일 사진 묶음/photo_003.jpg`), `그림 링크 ${links.total}개, 깨진 것 ${links.broken.length}개`);
@@ -898,9 +907,9 @@
         await nsleep(400);
         const inVault = (await readNote(`${DIR}/합칠 사진 1 모음.md`)) || '';
         const vaultLinks = await brokenImageLinks(`${DIR}/합칠 사진 1 모음.md`);
-        check(G, '볼트 안 그림도 「첫 그림 이름 모음」으로 합친다', done && inVault.includes('감사') && inVault.includes('축복') && vaultLinks.total === picked.length && vaultLinks.broken.length === 0, `그림 링크 ${vaultLinks.total}/${picked.length}`);
+        check(G, '볼트 안 그림도 「첫 그림 이름 모음」으로 합친다', done && inVault.includes('찬송') && inVault.includes('선언') && vaultLinks.total === picked.length && vaultLinks.broken.length === 0, `그림 링크 ${vaultLinks.total}/${picked.length}`);
         if (picked.length === 5) {
-          check(G, '아이폰 사진(HEIC)도 함께 합친다', inVault.includes('예배') && inVault.indexOf('예배') > inVault.indexOf('회개') && inVault.indexOf('예배') < inVault.indexOf('축복'), `예배 위치 ${inVault.indexOf('예배')}`);
+          check(G, '아이폰 사진(HEIC)도 함께 합친다', inVault.includes('예배') && inVault.indexOf('예배') > inVault.indexOf('기도') && inVault.indexOf('예배') < inVault.indexOf('선언'), `예배 위치 ${inVault.indexOf('예배')}`);
         }
         check(G, '원본 삭제를 켜 두어도 원본 그림은 그대로 둔다', picked.every((file) => exists(file.path)));
         const one = await p.convertImageSet(picked.slice(0, 1));
@@ -963,9 +972,17 @@
     }
 
     // ══ 창이 가려진 상태 ══
-    if (wants('hidden') && win && fs.existsSync(path.join(samples, '스캔본.pdf'))) {
+    if (wants('hidden') && win) {
       const G = '창이 가려진 상태';
       Object.assign(p.settings, TEST_SETTINGS);
+      // 맥은 sips 로 만든 스캔본을 쓰고, 그 밖(윈도우)에서는 글을 그린 그림으로 스캔 PDF 를 직접 짠다
+      if (!fs.existsSync(path.join(samples, '스캔본.pdf'))) {
+        const sheet = drawLines(['주일 예배 안내', '수요 기도회는 저녁 일곱 시입니다']);
+        fs.writeFileSync(
+          path.join(samples, '스캔본.pdf'),
+          makePdf([{ jpeg: await canvasBytes(sheet, 'image/jpeg', 0.92), width: sheet.width, height: sheet.height }])
+        );
+      }
       const DEST = `${ROOT}/가려짐`;
       win.minimize();
       await nsleep(2500);
@@ -983,7 +1000,7 @@
     // ══ 변환 뒤 옵시디언 PDF 뷰어 ══
     if (wants('viewer')) {
       const G = '변환 뒤 옵시디언';
-      const pdfPath = [`${ROOT}/감시/스캔본.pdf`, `${ROOT}/일괄/빈 파일.pdf`].find((candidate) => exists(candidate) && app.vault.getAbstractFileByPath(candidate).stat.size > 0);
+      const pdfPath = [`${ROOT}/감시/스캔본.pdf`, `${ROOT}/쪽 범위/여러 쪽.pdf`, `${ROOT}/일괄/빈 파일.pdf`].find((candidate) => exists(candidate) && app.vault.getAbstractFileByPath(candidate).stat.size > 0);
       if (pdfPath && !document.hidden) {
         const leaf = app.workspace.getLeaf('tab');
         await leaf.openFile(app.vault.getAbstractFileByPath(pdfPath));

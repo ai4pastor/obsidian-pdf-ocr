@@ -31,6 +31,29 @@ npm run dev-test -- --docs ~/시험문서  # 실제 문서(hwp·hwpx·pdf·epub 
 | `hidden` | 창을 최소화한 채 스캔 PDF 글자 인식이 끝나는지 (창이 잠깐 최소화됩니다) |
 | `viewer` | 변환 뒤 옵시디언 PDF 뷰어·전역 pdf.js·단축키 범위가 멀쩡한지 |
 
+## 윈도우에서 돌리기
+
+윈도우에도 옵시디언(설정 → 일반 → 명령줄 도구 켜기)과 Node 가 있으면 같은 시험이 돕니다.
+수강생용·개인 볼트를 건드리지 않게 **시험 전용 볼트**를 따로 만들어 씁니다(`win-vault.mjs`).
+
+```bat
+:: 윈도우 안에서 (옵시디언은 꺼 둔 채)
+node scripts\dev-test\win-vault.mjs prepare        & :: C:\Obsidian\a4p-dev-test 를 만들고 지금 빌드를 넣는다
+start "" "C:\Program Files\Obsidian\Obsidian.exe"  & :: 처음 한 번은 「Trust author and enable plugins」를 누른다
+node scripts\dev-test\run.mjs --vault a4p-dev-test
+:: 끝나면 옵시디언을 끄고
+node scripts\dev-test\win-vault.mjs restore        & :: 원래 열려 있던 볼트가 다시 열리게 되돌린다
+```
+
+- 맥의 Parallels 윈도우라면 리포가 `C:\Mac\Home\Projects\obsidian-pdf-ocr` 로 보이므로 복사 없이 그대로 돌립니다.
+  맥 쪽에서 몰 때는 `prlctl exec "Windows 11" --current-user cmd /c "cd /d <리포> && node scripts\dev-test\run.mjs --vault a4p-dev-test"`.
+  옵시디언을 띄울 때 `cmd /c start …` 는 돌아오지 않으니 `powershell -Command "Start-Process '…\Obsidian.exe'"` 를 씁니다.
+  화면이 잠들어 있으면 `prlctl exec` 가 「Unable to open new session」으로 실패합니다 — 키를 한 번 보내 깨웁니다(`prlctl send-key-event`).
+- 윈도우에는 `textutil`·LibreOffice·`sips` 가 없어 워드·파워포인트·엑셀·HEIC 자료는 건너뜁니다(2026-12-03 기준 89개 확인).
+  한글(hwp) 등은 `--docs <폴더>` 로 실제 문서를 넣어 봅니다.
+- 윈도우 내장 OCR 은 굵은 글씨의 「사」를 「지」로 읽는 일이 있어(감사 → 감지), 글자 인식 확인에는 두 엔진이 모두 바로 읽는 낱말을 씁니다.
+- 설정 창이 열려 있으면 시험이 먼저 닫습니다 — 새 옵시디언은 설정을 따로 뜨는 창으로 열고, 그 창에 초점이 있으면 플러그인 창이 그쪽에 떠서 찾지 못합니다.
+
 ## 새 형식을 더할 때
 
 `run.mjs` 의 `makeSamples()` 에 자료와 기대값(`expect`·`includes`·`errorIncludes`)을 한 줄 더합니다.

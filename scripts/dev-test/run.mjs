@@ -37,8 +37,11 @@ const PLUGIN_ID = 'a4p-pdf-ocr';
 
 // ── 옵시디언 CLI ────────────────────────────────────────────────
 
+// 윈도우에서는 콘솔용 실행 파일(Obsidian.com)을 꼭 집어 부른다 — 이름만 쓰면 창 프로그램(Obsidian.exe)이 뜬다
+const OBSIDIAN_CLI = process.platform === 'win32' ? 'Obsidian.com' : 'obsidian';
+
 function obsidian(...cliArgs) {
-	return execFileSync('obsidian', [`vault=${vault}`, ...cliArgs], {
+	return execFileSync(OBSIDIAN_CLI, [`vault=${vault}`, ...cliArgs], {
 		encoding: 'utf8',
 		stdio: ['ignore', 'pipe', 'pipe'],
 		timeout: 120000,
@@ -49,7 +52,7 @@ function obsidian(...cliArgs) {
 function evalInVault(code) {
 	const output = obsidian('eval', `code=${code}`);
 	const line = output
-		.split('\n')
+		.split(/\r?\n/)
 		.reverse()
 		.find((text) => text.startsWith('=> '));
 	return line ? line.slice(3) : '';
