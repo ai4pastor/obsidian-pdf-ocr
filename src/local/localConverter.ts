@@ -165,7 +165,12 @@ export class LocalConverter extends BaseConverter {
       }
 
       if (settings.templaterTemplate) {
-        await applyTemplaterTemplate(app, settings.templaterTemplate, targetMdPath(source));
+        await applyTemplaterTemplate(
+          app,
+          settings.templaterTemplate,
+          targetMdPath(source),
+          options?.openAfterConversion ?? true
+        );
       }
       return true;
     } catch (error) {

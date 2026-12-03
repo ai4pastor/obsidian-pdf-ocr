@@ -110,39 +110,6 @@ export class MarkerBatchOverwriteDialog extends Modal {
   }
 }
 
-export class MarkerSupportedLangsDialog extends Modal {
-  title: string;
-  message: string;
-  link: string;
-  linkText: string;
-
-  constructor(app: App) {
-    super(app);
-    this.title = '지원 언어';
-    this.message = '지원 언어 목록은 아래 링크에서 확인하세요:';
-    this.link =
-      'https://github.com/VikParuchuri/surya/blob/master/surya/languages.py';
-    this.linkText = '지원 언어 목록 (VikParuchuri/surya)';
-  }
-
-  onOpen() {
-    const { contentEl } = this;
-    contentEl.createEl('h2', { text: this.title });
-    contentEl.createEl('p', {
-      text: this.message,
-    });
-    contentEl.createEl('a', {
-      text: this.linkText,
-      attr: { href: this.link },
-    });
-  }
-
-  onClose() {
-    const { contentEl } = this;
-    contentEl.empty();
-  }
-}
-
 export interface BatchResultRow {
   name: string;
   status: 'ok' | 'failed' | 'skipped' | 'cancelled';

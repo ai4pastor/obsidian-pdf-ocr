@@ -20,10 +20,5 @@
   },
   "include": [
     "src/**/*.ts"
-  ],
-  "exclude": [
-    "src/converters/datalabConverter.ts",
-    "src/converters/markerApiDocker.ts",
-    "src/converters/markerPythonApi.ts"
   ]
 }

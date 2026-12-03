@@ -37,7 +37,7 @@ export interface MarkerSettings {
   deleteOriginal: boolean;
   extractContent: string;
   writeMetadata: boolean;
-  movePDFtoFolder: boolean;
+  movePDFtoFolder: boolean; // 더 쓰지 않음 — 옛 설정 파일과 맞추려고 남겨 둠
   createAssetSubfolder: boolean;
   apiEndpoint: string;
   apiKey?: string; // Keep for backward compatibility and selfhosted/python-api
@@ -67,7 +67,7 @@ export interface MarkerSettings {
   ocrEnabled?: boolean;
   // 로컬 엔진: PDF 쪽마다 반복되는 머리글·바닥글(쪽 번호 등) 지우기
   removeHeaderFooter?: boolean;
-  // 로컬 엔진: OCR 로 읽은 스캔 쪽의 원본 그림(JPEG)도 노트에 함께 넣기
+  // 로컬 엔진: OCR 로 읽은 스캔 쪽·그림 파일의 원본 그림(JPEG)도 노트에 함께 넣기
   ocrPageImages?: boolean;
   // 「컴퓨터에서 가져와 변환」 창이 마지막으로 쓴 폴더(볼트 맨 위면 '')와 원본 함께 넣기 선택
   importFolder?: string;
@@ -201,9 +201,9 @@ export class MarkerSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
-      .setName('스캔 쪽 원본 그림도 넣기')
+      .setName('원본 그림도 넣기')
       .setDesc(
-        'OCR로 읽은 스캔 쪽은 원본 쪽 그림(JPEG)을 글 위에 함께 넣습니다. 영수증·증명서처럼 생김새가 중요한 문서에 좋습니다. ' +
+        'OCR로 읽은 스캔 쪽과 사진·그림 파일은 원본 그림(가볍게 줄인 JPEG)을 글 위에 함께 넣습니다. 영수증·증명서·책 사진처럼 원본과 대조해야 하는 문서에 좋습니다. ' +
           '끄면 글만 넣습니다(쪽이 많은 책 스캔은 꺼 두면 가볍습니다).'
       )
       .addToggle((toggle) =>
@@ -288,37 +288,13 @@ export class MarkerSettingTab extends PluginSettingTab {
     // Add a heading for general settings
     containerEl.createEl('h3', { text: '일반 설정' });
 
-    // // setting for how to bundle the pdf (options are new folder for each pdf or everything in the current folder)
-    // const createFolderSetting = new Setting(containerEl)
-    // 	.setName('New folder for each PDF')
-    // 	.setDesc('Create a new folder for each PDF that is converted.')
-    // 	.addToggle((toggle) =>
-    // 		toggle
-    // 			.setValue(this.plugin.settings.createFolder)
-    // 			.onChange(async (value) => {
-    // 				this.plugin.settings.createFolder = value;
-    // 				await this.plugin.saveSettings();
-    // 				updateMovePDFSetting(value);
-    // 			})
-    // 	);
-
-    // setting for whether to move the pdf to the folder
-    const movePDFToggle = new Setting(containerEl)
-      .setName('PDF를 폴더로 이동')
-      .setDesc('변환 후 원본 PDF를 결과 폴더로 이동합니다')
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.movePDFtoFolder)
-          .onChange(async (value) => {
-            this.plugin.settings.movePDFtoFolder = value;
-            await this.plugin.saveSettings();
-          })
-      );
-
     // setting for whether to create an asset subfolder
     new Setting(containerEl)
       .setName('이미지 하위 폴더 생성')
-      .setDesc('PDF와 같은 이름의 하위 폴더를 만들어 추출된 이미지를 모아둡니다')
+      .setDesc(
+        '원본 파일과 같은 이름의 하위 폴더를 만들어 그림을 모아 둡니다(예: 강의안/image_001.png). ' +
+          '끄면 노트와 같은 폴더에 "강의안_image_001.png"처럼 노트 이름을 앞에 붙여 넣습니다.'
+      )
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.createAssetSubfolder)
@@ -331,7 +307,7 @@ export class MarkerSettingTab extends PluginSettingTab {
     // setting for which content to extract from the pdf
     new Setting(containerEl)
       .setName('추출할 콘텐츠')
-      .setDesc('PDF에서 어떤 내용을 추출할지 선택합니다')
+      .setDesc('문서에서 무엇을 꺼낼지 고릅니다. "텍스트만"은 그림을 넣지 않아 노트가 가볍습니다.')
       .addDropdown((dropdown) =>
         dropdown
           .addOption('all', '전체 추출')
@@ -361,7 +337,10 @@ export class MarkerSettingTab extends PluginSettingTab {
     // setting for whether the original file should be deleted after conversion
     new Setting(containerEl)
       .setName('원본 파일 삭제')
-      .setDesc('변환 후 원본 파일(PDF·DOCX·이미지 등)을 삭제합니다.')
+      .setDesc(
+        '변환 후 볼트 안의 원본 파일(PDF·HWP·이미지 등)을 휴지통으로 보냅니다. ' +
+          '「컴퓨터에서 가져와 변환」으로 고른 볼트 밖의 원본은 지우지 않습니다.'
+      )
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.deleteOriginal)
@@ -384,13 +363,6 @@ export class MarkerSettingTab extends PluginSettingTab {
             await this.plugin.saveSettings();
           })
       );
-
-    // Helper function to update the state of the 'Move PDF to Folder' setting
-    const updateMovePDFSetting = (createFolderEnabled: boolean) => {
-      this.plugin.settings.movePDFtoFolder =
-        this.plugin.settings.movePDFtoFolder && createFolderEnabled;
-      movePDFToggle.settingEl.toggle(createFolderEnabled);
-    };
 
     // Helper function to update the state of the 'Write Metadata' setting
     const updateWriteMetadataSetting = (extractContent: string) => {
@@ -479,7 +451,6 @@ export class MarkerSettingTab extends PluginSettingTab {
       );
 
     // Initialize settings state
-    updateMovePDFSetting(this.plugin.settings.createFolder);
     updateWriteMetadataSetting(this.plugin.settings.extractContent);
   }
 }

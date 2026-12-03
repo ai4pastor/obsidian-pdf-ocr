@@ -109,6 +109,7 @@ import {
   createMarkdownFile,
   deleteOriginalFile,
   ensureFolder,
+  prefixImageNames,
 } from './utils/fileUtils';
 import { checkSettings } from './utils/settingsUtils';
 
@@ -158,6 +159,17 @@ export abstract class BaseConverter implements Converter {
 
       await createConversionFolder(app, folderPath);
 
+      // 이미지 하위 폴더를 끈 경우: 그림이 노트와 같은 폴더에 섞이므로 이름 앞에 노트 이름을 붙인다
+      if (
+        !settings.createAssetSubfolder &&
+        settings.extractContent !== 'text' &&
+        data.images &&
+        Object.keys(data.images).length > 0
+      ) {
+        const prefixed = prefixImageNames(data.markdown, data.images, source.basename);
+        data = { ...data, markdown: prefixed.markdown, images: prefixed.images };
+      }
+
       // Process content based on settings
       if (settings.extractContent !== 'images' && data.markdown) {
         await createMarkdownFile(
@@ -202,24 +214,8 @@ export abstract class BaseConverter implements Converter {
         await addMetadataToMarkdownFile(app, data.metadata, folderPath, source);
       }
 
-      // 원본 이동·삭제는 볼트 안 파일일 때만 — 컴퓨터에서 가져온 바깥 파일은 절대 건드리지 않는다
+      // 원본 삭제는 볼트 안 파일일 때만 — 컴퓨터에서 가져온 바깥 파일은 절대 건드리지 않는다
       const originalFile = source.vaultFile;
-      if (originalFile && settings.movePDFtoFolder) {
-        try {
-          const newFilePath = folderPath + originalFile.name;
-          if (newFilePath !== originalFile.path) {
-            await app.vault.rename(originalFile, newFilePath);
-          }
-        } catch (error) {
-          console.error(
-            `Failed to move original file to folder: ${error.message}`,
-            error
-          );
-          say(options, '오류: 원본 파일을 대상 폴더로 이동하지 못했습니다');
-          options?.report?.notes.push('원본 파일을 대상 폴더로 옮기지 못했습니다.');
-        }
-      }
-
       if (originalFile && settings.deleteOriginal) {
         await deleteOriginalFile(app, originalFile, options?.quiet);
       }

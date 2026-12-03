@@ -65,6 +65,37 @@ export async function checkForExistingFiles(
   });
 }
 
+/** 마크다운 링크 주소에 쓸 수 있게 — 공백·괄호는 링크를 끊으므로 퍼센트 인코딩(한글은 그대로 둬 읽기 쉽게) */
+export function encodeLinkPath(path: string): string {
+  return path.replace(/\s+/g, '%20').replace(/\(/g, '%28').replace(/\)/g, '%29');
+}
+
+/**
+ * 이미지 하위 폴더를 쓰지 않을 때: 그림 이름이 문서마다 같아서(image_001.png·page_001.jpg·photo.jpg …)
+ * 같은 폴더의 다른 노트 그림을 덮어쓴다. 그림 이름 앞에 노트 이름을 붙이고 마크다운의 링크도 함께 바꾼다.
+ */
+export function prefixImageNames(
+  markdown: string | undefined,
+  images: { [key: string]: string | Uint8Array },
+  basename: string
+): { markdown: string | undefined; images: { [key: string]: string | Uint8Array } } {
+  const renamed: { [key: string]: string | Uint8Array } = {};
+  const map = new Map<string, string>();
+  for (const [name, data] of Object.entries(images)) {
+    const newName = `${basename}_${name}`;
+    map.set(name, newName);
+    renamed[newName] = data;
+  }
+  const rewritten = markdown?.replace(
+    /!\[[^\]\n]*\]\(([^)\s]+)\)/g,
+    (match: string, target: string) => {
+      const newName = map.get(target);
+      return newName ? `![${newName}](${encodeLinkPath(newName)})` : match;
+    }
+  );
+  return { markdown: rewritten, images: renamed };
+}
+
 // 이미지 데이터(base64 문자열 또는 바이트)를 정확한 길이의 ArrayBuffer 로
 function toImageArrayBuffer(data: string | Uint8Array): ArrayBuffer {
   if (typeof data === 'string') return base64ToArrayBuffer(data);
@@ -134,11 +165,7 @@ export async function createMarkdownFile(
   // 이미지 하위 폴더 사용 시: 마크다운 이미지 링크를 "원본이름/이미지파일명" 형식으로 교체
   // (한 줄에 그림이 여럿이어도 각각 바꾸고, 웹 주소·data URI·이미 경로가 붙은 링크는 그대로 둔다)
   if (settings.createAssetSubfolder) {
-    // 공백·괄호는 마크다운 링크를 끊으므로 퍼센트 인코딩 (한글은 그대로 둬 읽기 쉽게)
-    const folderName = source.basename
-      .replace(/\s+/g, '%20')
-      .replace(/\(/g, '%28')
-      .replace(/\)/g, '%29');
+    const folderName = encodeLinkPath(source.basename);
     markdown = markdown.replace(
       /!\[[^\]\n]*\]\(([^)\s]+)\)/g,
       (match: string, target: string) =>
@@ -169,7 +196,8 @@ export async function createMarkdownFile(
   if (!quiet) new Notice(`마크다운 파일 생성: ${fileName}`);
   // 일괄 변환 시에는 파일마다 새 탭을 열지 않음
   if (openAfterConversion) {
-    app.workspace.openLinkText(file.path, '', true);
+    // 끝까지 기다린다 — 뒤이어 템플릿을 적용할 때 이 탭을 찾아 쓴다
+    await app.workspace.openLinkText(file.path, '', true);
   }
 }
 

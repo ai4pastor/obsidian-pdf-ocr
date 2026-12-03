@@ -178,7 +178,8 @@ export class MistralAIConverter extends BaseConverter {
         await applyTemplaterTemplate(
           app,
           settings.templaterTemplate,
-          targetMdPath(source)
+          targetMdPath(source),
+          options?.openAfterConversion ?? true
         );
       }
 

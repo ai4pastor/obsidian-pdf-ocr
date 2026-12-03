@@ -8,7 +8,7 @@ export function checkSettings(settings: MarkerSettings): boolean {
     settings.extractContent !== 'all'
   ) {
     new Notice(
-      'Err: Invalid content extraction setting for Marker, check settings'
+      '설정의 "추출할 콘텐츠" 값이 올바르지 않습니다. 설정 → A4P 문서 변환에서 다시 골라 주세요.'
     );
     return false;
   }

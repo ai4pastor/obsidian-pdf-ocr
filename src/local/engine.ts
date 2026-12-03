@@ -2,7 +2,7 @@
 import { parse, VERSION as KORDOC_VERSION } from 'kordoc';
 import type { ParseFailure, ParseSuccess } from 'kordoc';
 import type { MarkerSettings } from '../settings';
-import { PdfPageRenderer, imageFileToPng } from './imaging';
+import { PdfPageRenderer, imageFileToOcrImages } from './imaging';
 import { convertImageWithMacSips, getOcrSupport, recognizePngs } from './ocr';
 import { linesToMarkdown } from './ocr/layout';
 import { withPdfGlobals } from './pdfGlobals';
@@ -32,6 +32,8 @@ const ENCRYPTED_MESSAGE =
 const OCR_CHUNK = 4;
 /** 노트에 넣는 스캔 쪽 그림의 긴 변(픽셀) */
 const PAGE_IMAGE_LONG_SIDE = 1800;
+/** 그림 파일을 변환할 때 노트에 함께 넣는 원본 그림 이름 */
+const PHOTO_IMAGE_NAME = 'photo.jpg';
 
 interface OcrPageResult {
   markdown: string;
@@ -320,9 +322,20 @@ async function convertImage(
   }
 
   status('그림에서 글자를 읽는 중…');
+  // 원본 그림도 노트에 넣을지 — 스캔 쪽과 같은 설정을 따른다(텍스트만 추출이면 만들지 않는다)
+  const withImage =
+    (options.settings.ocrPageImages ?? true) && options.settings.extractContent !== 'text';
   let png: Uint8Array;
+  let photo: Uint8Array | undefined;
   try {
-    png = await imageFileToPng(data, extension, support.maxSide);
+    const converted = await imageFileToOcrImages(
+      data,
+      extension,
+      support.maxSide,
+      withImage ? PAGE_IMAGE_LONG_SIDE : undefined
+    );
+    png = converted.png;
+    photo = converted.jpeg;
   } catch (error) {
     console.error('[A4P 문서 변환] 그림 열기 실패:', error);
     return {
@@ -332,14 +345,21 @@ async function convertImage(
     };
   }
   const [page] = await recognizePngs([png]);
-  const markdown = linesToMarkdown(page?.lines ?? []);
-  if (!markdown.trim()) {
+  const text = linesToMarkdown(page?.lines ?? []);
+  if (!text.trim()) {
     return { success: false, error: '그림에서 글자를 찾지 못했습니다.', notes: [] };
+  }
+  // 원본 그림을 글 위에 둔다(원본과 대조하기 쉽게) — 스캔 쪽과 같은 방식
+  const images: Record<string, Uint8Array> = {};
+  let markdown = text;
+  if (photo) {
+    images[PHOTO_IMAGE_NAME] = photo;
+    markdown = `![${PHOTO_IMAGE_NAME}](${PHOTO_IMAGE_NAME})\n\n${text}`;
   }
   return {
     success: true,
     markdown,
-    images: {},
+    images,
     metadata: { filetype: options.extension, processor: support.label },
     notes: [],
   };

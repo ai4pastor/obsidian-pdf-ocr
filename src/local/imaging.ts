@@ -65,6 +65,19 @@ export async function imageFileToPng(
   extension: string,
   maxSide: number
 ): Promise<Uint8Array> {
+  return (await imageFileToOcrImages(bytes, extension, maxSide)).png;
+}
+
+/**
+ * 그림 파일을 OCR 용 PNG 로 바꾸고, embedLongSide 를 주면 노트에 넣을 가벼운 JPEG(긴 변 embedLongSide 이하)도 함께 만든다.
+ * JPEG 는 원본 그림에서 바로 줄인다(OCR 용으로 키운 그림에서 만들지 않는다).
+ */
+export async function imageFileToOcrImages(
+  bytes: ArrayBuffer,
+  extension: string,
+  maxSide: number,
+  embedLongSide?: number
+): Promise<{ png: Uint8Array; jpeg?: Uint8Array }> {
   const blob = new Blob([bytes], { type: IMAGE_MIME[extension] ?? 'application/octet-stream' });
   const bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image' });
   try {
@@ -76,10 +89,26 @@ export async function imageFileToPng(
     const { canvas, ctx } = whiteCanvas(bitmap.width * scale, bitmap.height * scale);
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    let png: Uint8Array;
     try {
-      return await canvasToPng(canvas);
+      png = await canvasToPng(canvas);
     } finally {
       releaseCanvas(canvas);
+    }
+    if (!embedLongSide) return { png };
+
+    const embedScale = Math.min(1, embedLongSide / longSide);
+    const embed = whiteCanvas(bitmap.width * embedScale, bitmap.height * embedScale);
+    try {
+      embed.ctx.imageSmoothingQuality = 'high';
+      embed.ctx.drawImage(bitmap, 0, 0, embed.canvas.width, embed.canvas.height);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        embed.canvas.toBlob(resolve, 'image/jpeg', 0.85)
+      );
+      if (!blob) throw new Error('그림을 JPEG로 만들지 못했습니다');
+      return { png, jpeg: new Uint8Array(await blob.arrayBuffer()) };
+    } finally {
+      releaseCanvas(embed.canvas);
     }
   } finally {
     bitmap.close();
