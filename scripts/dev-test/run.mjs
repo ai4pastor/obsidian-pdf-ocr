@@ -9,7 +9,8 @@
 // 옵션
 //  --vault <이름>   옵시디언 볼트 이름 (기본: 환경변수 A4P_TEST_VAULT 또는 obsidian_dev_vault)
 //  --deploy         시험 전에 지금 빌드(main.js·manifest.json·styles.css)를 볼트 플러그인 폴더에 넣는다
-//  --docs <폴더>    실제 문서(hwp·hwpx·pdf 등)가 든 폴더 — 있으면 그 파일들도 가져오기 시험에 넣는다
+//  --docs <폴더>    실제 문서(hwp·hwpx·pdf 등)가 든 폴더 — 있으면 그 파일들도 가져오기 시험에 넣는다(형식마다 하나씩)
+//  --docs-all       --docs 폴더 바로 안의 문서를 형식마다 하나가 아니라 모두 넣는다(원본은 건드리지 않는다)
 //  --only <묶음>    쉼표로 고른 묶음만: import,watch,batch,meta,rename,pages,photos,templater,hidden,viewer
 //  --keep           시험 자료 임시 폴더를 지우지 않고 남긴다
 import { execFileSync } from 'node:child_process';
@@ -304,13 +305,20 @@ async function makeSamples() {
 
 	// ── 실제 문서 폴더(선택) — 한글(hwp)처럼 만들어 낼 수 없는 형식 ──
 	if (docsDir && fs.existsSync(docsDir)) {
-		const wanted = ['hwp', 'hwpx', 'hml', 'pdf', 'pptx', 'docx', 'epub'];
+		const wanted = ['hwp', 'hwpx', 'hml', 'pdf', 'pptx', 'ppt', 'docx', 'doc', 'xlsx', 'xls', 'epub', 'odt', 'rtf'];
+		const all = flag('docs-all');
 		const seen = new Set();
+		let index = 0;
 		for (const name of fs.readdirSync(docsDir).sort()) {
+			if (name.startsWith('.') || !fs.statSync(path.join(docsDir, name)).isFile()) continue;
 			const ext = name.split('.').pop().toLowerCase();
-			if (!wanted.includes(ext) || seen.has(ext)) continue;
+			if (!wanted.includes(ext) || (!all && seen.has(ext))) continue;
 			seen.add(ext);
-			const target = `실제 문서 ${ext}.${ext}`;
+			index++;
+			// 모두 넣을 때는 원래 이름을 살리고 번호를 붙여 서로 겹치지 않게 한다
+			const target = all
+				? `실제 ${String(index).padStart(2, '0')} ${name.normalize('NFC')}`
+				: `실제 문서 ${ext}.${ext}`;
 			fs.copyFileSync(path.join(docsDir, name), path.join(samples, target));
 			manifest.push({ file: target, expect: 'ok', real: true });
 		}

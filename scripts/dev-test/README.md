@@ -7,6 +7,7 @@ npm run build
 npm run dev-test -- --deploy          # 지금 빌드를 개발 볼트에 넣고 전체 시험
 npm run dev-test -- --only import     # 묶음 하나만 (import,watch,batch,meta,rename,pages,photos,templater,hidden,viewer)
 npm run dev-test -- --docs ~/시험문서  # 실제 문서(hwp·hwpx·pdf·epub …)도 가져오기 시험에 넣기
+npm run dev-test -- --only import --docs ~/시험문서 --docs-all   # 폴더 바로 안의 문서를 형식마다 하나가 아니라 모두
 ```
 
 - 볼트 이름: `--vault <이름>` 또는 환경변수 `A4P_TEST_VAULT` (기본 `obsidian_dev_vault`). 옵시디언이 켜져 있어야 합니다.
@@ -50,7 +51,8 @@ node scripts\dev-test\win-vault.mjs restore        & :: 원래 열려 있던 볼
   옵시디언을 띄울 때 `cmd /c start …` 는 돌아오지 않으니 `powershell -Command "Start-Process '…\Obsidian.exe'"` 를 씁니다.
   화면이 잠들어 있으면 `prlctl exec` 가 「Unable to open new session」으로 실패합니다 — 키를 한 번 보내 깨웁니다(`prlctl send-key-event`).
 - 윈도우에는 `textutil`·LibreOffice·`sips` 가 없어 워드·파워포인트·엑셀·HEIC 자료는 건너뜁니다(2026-12-03 기준 89개 확인).
-  한글(hwp) 등은 `--docs <폴더>` 로 실제 문서를 넣어 봅니다.
+  한글(hwp) 등은 `--docs <폴더> --docs-all` 로 실제 문서를 넣어 봅니다(맥 홈 폴더는 윈도우에서 `C:\\Mac\\Home\\…` 로 보입니다).
+  2026-12-03: 실제 문서 12개(한글 3·PDF 7·워드·파워포인트)를 맥과 윈도우에서 변환해 견주니 11개는 글자 하나까지 같았고, 스캔본만 OCR 엔진이 달라 달랐습니다.
 - 윈도우 내장 OCR 은 굵은 글씨의 「사」를 「지」로 읽는 일이 있어(감사 → 감지), 글자 인식 확인에는 두 엔진이 모두 바로 읽는 낱말을 씁니다.
 - 설정 창이 열려 있으면 시험이 먼저 닫습니다 — 새 옵시디언은 설정을 따로 뜨는 창으로 열고, 그 창에 초점이 있으면 플러그인 창이 그쪽에 떠서 찾지 못합니다.
 
