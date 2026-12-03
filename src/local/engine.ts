@@ -1,17 +1,32 @@
 // 로컬 변환 엔진(무거운 부분) — localConverter.ts 가 처음 변환할 때만 불러온다(데스크톱 전용).
 import { parse, VERSION as KORDOC_VERSION } from 'kordoc';
 import type { ParseFailure, ParseSuccess } from 'kordoc';
-import type { ConversionResult } from '../converter';
 import type { MarkerSettings } from '../settings';
 import { PdfPageRenderer, imageFileToPng } from './imaging';
-import { getOcrSupport, recognizePngs } from './ocr';
+import { convertImageWithMacSips, getOcrSupport, recognizePngs } from './ocr';
 import { linesToMarkdown } from './ocr/layout';
 import { withPdfGlobals } from './pdfGlobals';
+import { inspectOle, sniff, type SniffKind } from './sniff';
+import { convertHtml } from './textFormats';
+import type { LocalConversionResult } from './types';
 
 export { getOcrSupport } from './ocr';
+export type { LocalConversionResult } from './types';
 export const ENGINE_VERSION = KORDOC_VERSION;
 
-export const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg'];
+/** 그림 파일 확장자 — heic·heif·tif·tiff 는 브라우저가 못 열어 맥 내장 도구를 거친다 */
+export const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'heic', 'heif', 'tif', 'tiff'];
+const OS_CONVERTED_IMAGE_EXTENSIONS = ['heic', 'heif', 'tif', 'tiff'];
+const IMAGE_KINDS: SniffKind[] = ['png', 'jpeg', 'gif', 'webp', 'bmp', 'avif', 'tiff', 'heic'];
+/** 이름은 오피스 문서인데 속은 웹 문서(HTML)인 파일이 흔한 확장자 — 관공서·학교 사이트의 "엑셀 내려받기" 등 */
+const HTML_DISGUISE_EXTENSIONS = ['xls', 'xlsx', 'doc', 'docx'];
+
+const LEGACY_DOC_MESSAGE =
+  '옛 워드 형식(.doc)은 로컬 변환을 지원하지 않습니다. 워드에서 .docx 로 다시 저장한 뒤 변환해 주세요.';
+const LEGACY_PPT_MESSAGE =
+  '옛 파워포인트 형식(.ppt)은 로컬 변환을 지원하지 않습니다. 파워포인트에서 .pptx 로 다시 저장한 뒤 변환해 주세요.';
+const ENCRYPTED_MESSAGE =
+  '암호가 걸린 문서입니다. 원래 프로그램에서 암호를 풀고 다시 저장한 뒤 변환해 주세요.';
 
 /** OCR 을 한 번에 몇 쪽씩 묶어 돌릴지 — 진행 표시를 위해 나눈다 */
 const OCR_CHUNK = 4;
@@ -30,26 +45,53 @@ export interface LocalConvertOptions {
   onStatus?: (message: string) => void;
 }
 
-export interface LocalConversionResult extends ConversionResult {
-  /** 변환은 됐지만 사용자에게 알릴 것(OCR 꺼짐 등) */
-  notes: string[];
-}
-
 export async function convertLocally(
   bytes: ArrayBuffer,
   options: LocalConvertOptions
 ): Promise<LocalConversionResult> {
-  if (IMAGE_EXTENSIONS.includes(options.extension)) {
-    return convertImage(bytes, options);
+  if (bytes.byteLength === 0) {
+    return { success: false, error: '빈 파일입니다.', notes: [] };
   }
-  return convertDocument(bytes, options);
+  // 확장자만 믿지 않고 실제 내용을 먼저 본다
+  const kind = sniff(bytes);
+  const extension = options.extension;
+
+  if (IMAGE_KINDS.includes(kind)) {
+    return convertImage(bytes, options, kind);
+  }
+  if (IMAGE_EXTENSIONS.includes(extension) && kind !== 'pdf' && kind !== 'zip' && kind !== 'ole2') {
+    return convertImage(bytes, options, kind);
+  }
+  if (kind === 'html' && HTML_DISGUISE_EXTENSIONS.includes(extension)) {
+    const result = convertHtml(bytes, extension);
+    if (result.success) {
+      result.notes.push(`이름은 .${extension} 이지만 속은 웹 문서(HTML)여서 그 내용으로 변환했습니다.`);
+    }
+    return result;
+  }
+  if (kind === 'rtf') {
+    return {
+      success: false,
+      error: 'RTF 형식은 지원하지 않습니다. 워드에서 .docx 로 다시 저장한 뒤 변환해 주세요.',
+      notes: [],
+    };
+  }
+  // 옛 워드·파워포인트(.doc·.ppt) — 이름만 옛 형식이고 속은 새 형식(zip)이면 그대로 변환된다
+  if ((extension === 'doc' || extension === 'ppt') && kind === 'ole2') {
+    const content = inspectOle(bytes);
+    if (content === 'encrypted') return { success: false, error: ENCRYPTED_MESSAGE, notes: [] };
+    if (content === 'doc') return { success: false, error: LEGACY_DOC_MESSAGE, notes: [] };
+    if (content === 'ppt') return { success: false, error: LEGACY_PPT_MESSAGE, notes: [] };
+  }
+  return convertDocument(bytes, options, kind);
 }
 
 // ── 문서(HWP·HWPX·PDF·DOCX·PPTX·XLSX) ─────────────────────────────
 
 async function convertDocument(
   bytes: ArrayBuffer,
-  options: LocalConvertOptions
+  options: LocalConvertOptions,
+  kind: SniffKind
 ): Promise<LocalConversionResult> {
   const status = options.onStatus ?? (() => undefined);
   const notes: string[] = [];
@@ -66,6 +108,13 @@ async function convertDocument(
   );
 
   if (!result.success) {
+    // 옛 오피스 통(OLE2)인데 kordoc 이 못 읽었으면 까닭을 더 구체적으로 알려 준다
+    if (kind === 'ole2' && result.code !== 'ENCRYPTED' && result.code !== 'DRM_PROTECTED') {
+      const content = inspectOle(bytes);
+      if (content === 'encrypted') return { success: false, error: ENCRYPTED_MESSAGE, notes };
+      if (content === 'doc') return { success: false, error: LEGACY_DOC_MESSAGE, notes };
+      if (content === 'ppt') return { success: false, error: LEGACY_PPT_MESSAGE, notes };
+    }
     return { success: false, error: describeFailure(result), notes };
   }
 
@@ -224,7 +273,8 @@ function mergeOcrPages(
 
 async function convertImage(
   bytes: ArrayBuffer,
-  options: LocalConvertOptions
+  options: LocalConvertOptions,
+  kind: SniffKind
 ): Promise<LocalConversionResult> {
   const status = options.onStatus ?? (() => undefined);
   if (!options.settings.ocrEnabled) {
@@ -238,8 +288,49 @@ async function convertImage(
   if (!support.ok) {
     return { success: false, error: support.message, notes: [] };
   }
+
+  let data = bytes;
+  let extension = options.extension;
+  // 아이폰 사진(HEIC)·TIFF 는 브라우저가 못 연다 — 맥은 내장 도구로 JPEG 로 바꿔 읽는다
+  const needsOsTool =
+    kind === 'heic' ||
+    kind === 'tiff' ||
+    (kind === 'unknown' && OS_CONVERTED_IMAGE_EXTENSIONS.includes(extension));
+  if (needsOsTool) {
+    if (process.platform !== 'darwin') {
+      return {
+        success: false,
+        error: '이 컴퓨터(윈도우)에서는 아직 HEIC·TIFF 그림을 읽지 못합니다. JPG나 PNG로 바꿔서 넣어 주세요.',
+        notes: [],
+      };
+    }
+    status('그림 형식을 바꾸는 중…');
+    try {
+      const jpeg = await convertImageWithMacSips(bytes, kind === 'tiff' ? 'tiff' : 'heic');
+      data = jpeg.buffer.slice(jpeg.byteOffset, jpeg.byteOffset + jpeg.byteLength) as ArrayBuffer;
+      extension = 'jpg';
+    } catch (error) {
+      console.error('[A4P 문서 변환] 그림 형식 바꾸기 실패:', error);
+      return {
+        success: false,
+        error: '그림을 열지 못했습니다(손상됐거나 지원하지 않는 그림입니다).',
+        notes: [],
+      };
+    }
+  }
+
   status('그림에서 글자를 읽는 중…');
-  const png = await imageFileToPng(bytes, options.extension, support.maxSide);
+  let png: Uint8Array;
+  try {
+    png = await imageFileToPng(data, extension, support.maxSide);
+  } catch (error) {
+    console.error('[A4P 문서 변환] 그림 열기 실패:', error);
+    return {
+      success: false,
+      error: '그림을 열지 못했습니다(손상됐거나 지원하지 않는 그림입니다).',
+      notes: [],
+    };
+  }
   const [page] = await recognizePngs([png]);
   const markdown = linesToMarkdown(page?.lines ?? []);
   if (!markdown.trim()) {

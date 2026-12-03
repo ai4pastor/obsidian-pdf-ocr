@@ -50,10 +50,14 @@ const IMAGE_MIME: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
 };
 
 /**
- * 그림 파일(png·jpg)을 OCR 에 알맞은 PNG 로 바꾼다.
+ * 그림 파일(png·jpg·webp·gif·bmp)을 OCR 에 알맞은 PNG 로 바꾼다.
  * 휴대폰 사진의 회전 정보(EXIF)를 반영하고, 긴 변을 maxSide 이하로 줄이거나 작은 그림은 키운다.
  */
 export async function imageFileToPng(
@@ -115,7 +119,10 @@ export class PdfPageRenderer {
       const viewport = page.getViewport({ scale });
       const { canvas, ctx } = whiteCanvas(viewport.width, viewport.height);
       try {
-        await page.render({ canvasContext: ctx, viewport }).promise;
+        // intent 'print' — pdf.js 는 화면용('display')으로 그릴 때 화면 갱신 신호(requestAnimationFrame)를 기다리는데,
+        // 옵시디언 창이 다른 창에 가려지거나 최소화되면 그 신호가 멈춰 변환이 그 자리에서 서 버린다.
+        // 인쇄용으로 그리면 그 신호를 쓰지 않아, 창이 가려져 있어도 끝까지 변환된다.
+        await page.render({ canvasContext: ctx, viewport, intent: 'print' }).promise;
         const png = await canvasToPng(canvas);
         const jpeg = embedLongSide ? await downscaledJpeg(canvas, embedLongSide) : undefined;
         return { png, jpeg };

@@ -1,3 +1,4 @@
+import { execFile } from 'child_process';
 import { promises as fsp } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -40,6 +41,34 @@ async function removeWorkDir(dir: string): Promise<void> {
   // 우리가 만든 임시 폴더만 지운다 — 다른 경로는 건드리지 않도록 이름을 확인
   if (!path.basename(dir).startsWith('a4p-doc-ocr-')) return;
   await fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+}
+
+/**
+ * 브라우저가 못 여는 그림(아이폰 HEIC·TIFF)을 맥 내장 도구(sips)로 JPEG 로 바꾼다 — 설치할 것 없음.
+ * sips 는 픽셀을 돌리지 않고 회전 정보(EXIF)를 그대로 옮기므로, 받은 쪽에서 회전 정보를 반영해 읽어야 한다.
+ * 여러 쪽 TIFF 는 첫 쪽만 나온다.
+ */
+export async function convertImageWithMacSips(bytes: ArrayBuffer, extension: string): Promise<Uint8Array> {
+  if (process.platform !== 'darwin') {
+    throw new Error('이 그림 형식은 맥에서만 읽을 수 있습니다');
+  }
+  const dir = await makeWorkDir();
+  try {
+    const input = path.join(dir, `source.${extension.replace(/[^a-z0-9]/gi, '') || 'img'}`);
+    const output = path.join(dir, 'converted.jpg');
+    await fsp.writeFile(input, new Uint8Array(bytes));
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        '/usr/bin/sips',
+        ['-s', 'format', 'jpeg', '-s', 'formatOptions', 'best', input, '--out', output],
+        { timeout: 60000 },
+        (error) => (error ? reject(error) : resolve())
+      );
+    });
+    return new Uint8Array(await fsp.readFile(output));
+  } finally {
+    await removeWorkDir(dir);
+  }
 }
 
 let cachedSupport: OcrSupport | null = null;

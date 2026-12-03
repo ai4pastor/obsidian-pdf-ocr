@@ -1,10 +1,18 @@
-import { App, Notice, TFile } from 'obsidian';
+import { App, Notice } from 'obsidian';
 import { applyTemplaterTemplate } from '../utils/templater';
 import { Mistral } from '@mistralai/mistralai';
 import { MarkerSettings } from '../settings';
-import { BaseConverter, ConversionResult, ConvertOptions } from '../converter';
+import {
+  BaseConverter,
+  ConversionResult,
+  ConversionSource,
+  ConvertOptions,
+  reportFailure,
+  say,
+  targetMdPath,
+} from '../converter';
 import { ConverterSettingDefinition } from '../utils/converterSettingsUtils';
-import { deleteOriginalFile, checkForExistingFiles } from '../utils/fileUtils';
+import { checkForExistingFiles } from '../utils/fileUtils';
 import { OCRPageObject } from '@mistralai/mistralai/models/components';
 
 // Mistral OCR 업로드 제한 (공식 문서: 50MB / 1,000페이지)
@@ -48,56 +56,58 @@ export class MistralAIConverter extends BaseConverter {
   async convert(
     app: App,
     settings: MarkerSettings,
-    file: TFile,
+    source: ConversionSource,
     options?: ConvertOptions
   ): Promise<boolean> {
-    const folderPath = await this.prepareConversion(settings, file);
-    if (!folderPath) return false;
+    const folderPath = await this.prepareConversion(settings, source);
+    if (folderPath === null) {
+      if (options?.report && !options.report.error) {
+        options.report.error = 'MistralAI에 연결하지 못했습니다(API 키·네트워크를 확인해 주세요).';
+      }
+      return false;
+    }
 
     // 일괄 변환에서 덮어쓰기를 이미 확인받았으면 파일별 다이얼로그 생략
     if (!options?.overwriteExisting) {
-      if (!(await checkForExistingFiles(app, folderPath, file))) {
+      if (!(await checkForExistingFiles(app, source))) {
+        if (options?.report) options.report.skipped = true;
         return true;
       }
     }
 
     if (!settings.mistralaiApiKey) {
-      new Notice('오류: MistralAI API 키가 설정되지 않았습니다');
       console.error('Missing MistralAI API key in settings');
-      return false;
+      return reportFailure(options, source, 'MistralAI API 키가 설정되지 않았습니다');
     }
 
     // 업로드 전에 크기 제한 확인 — API 오류보다 먼저 한국어로 안내
-    if (file.stat.size > MAX_FILE_SIZE_BYTES) {
-      const sizeMB = (file.stat.size / 1024 / 1024).toFixed(1);
-      new Notice(
-        `변환 실패: ${file.name} — 파일이 50MB 제한을 초과합니다 (현재 ${sizeMB}MB)`
-      );
-      return false;
+    if (source.size > MAX_FILE_SIZE_BYTES) {
+      const sizeMB = (source.size / 1024 / 1024).toFixed(1);
+      return reportFailure(options, source, `파일이 50MB 제한을 초과합니다 (현재 ${sizeMB}MB)`);
     }
 
-    new Notice('MistralAI OCR로 파일을 변환하는 중...', 4000);
+    say(options, 'MistralAI OCR로 파일을 변환하는 중...', 4000);
+    options?.onStatus?.('MistralAI로 변환하는 중…');
 
     const client = new Mistral({ apiKey: settings.mistralaiApiKey });
     let uploadedFileId: string | undefined;
 
     try {
       // Read the file content
-      const fileContent = await app.vault.readBinary(file);
+      const fileContent = await source.read();
 
       // Upload the file to MistralAI
-      new Notice('MistralAI에 파일 업로드 중...', 2000);
+      say(options, 'MistralAI에 파일 업로드 중...', 2000);
       const fileUpload = await client.files.upload({
         file: {
-          fileName: file.name,
+          fileName: source.name,
           content: fileContent,
         },
         purpose: 'ocr',
       });
 
       if (!fileUpload || !fileUpload.id) {
-        new Notice('MistralAI에 파일을 업로드하지 못했습니다');
-        return false;
+        return reportFailure(options, source, 'MistralAI에 파일을 업로드하지 못했습니다');
       }
 
       uploadedFileId = fileUpload.id;
@@ -117,15 +127,11 @@ export class MistralAIConverter extends BaseConverter {
         (settings.imageMinSize ?? 0) > 0 ? settings.imageMinSize : undefined;
 
       // 이미지 파일은 image_url, 문서(pdf/docx/pptx 등)는 document_url로 전달
-      const isImageFile = ['png', 'jpg', 'jpeg'].includes(
-        file.extension.toLowerCase()
-      );
+      const isImageFile = ['png', 'jpg', 'jpeg'].includes(source.extension);
 
       // 오피스 문서는 이미지를 base64로만 반환 가능 —
       // base64 미포함 요청 시 imageLimit=0을 명시하지 않으면 API가 400을 반환함
-      const isOfficeFile = ['docx', 'doc', 'pptx', 'ppt'].includes(
-        file.extension.toLowerCase()
-      );
+      const isOfficeFile = ['docx', 'doc', 'pptx', 'ppt'].includes(source.extension);
       const effectiveImageLimit =
         isOfficeFile && !includeImages ? 0 : imageLimit;
 
@@ -146,8 +152,7 @@ export class MistralAIConverter extends BaseConverter {
       });
 
       if (!ocrResponse || !ocrResponse.pages) {
-        new Notice('OCR 처리에 실패했습니다');
-        return false;
+        return reportFailure(options, source, 'OCR 처리에 실패했습니다');
       }
 
       // Parse OCR results
@@ -162,7 +167,7 @@ export class MistralAIConverter extends BaseConverter {
         settings,
         conversionResult,
         folderPath,
-        file,
+        source,
         options
       );
 
@@ -173,16 +178,15 @@ export class MistralAIConverter extends BaseConverter {
         await applyTemplaterTemplate(
           app,
           settings.templaterTemplate,
-          folderPath + file.basename + '.md'
+          targetMdPath(source)
         );
       }
 
-      new Notice('MistralAI OCR 변환이 완료되었습니다');
+      say(options, 'MistralAI OCR 변환이 완료되었습니다');
       return true;
     } catch (error) {
       console.error('MistralAI conversion error:', error.message, error.stack);
-      new Notice(`MistralAI 변환 실패: ${translateMistralError(error)}`);
-      return false;
+      return reportFailure(options, source, `MistralAI: ${translateMistralError(error)}`);
     } finally {
       if (
         settings.deleteFileFromMistralaiAfterConversion &&

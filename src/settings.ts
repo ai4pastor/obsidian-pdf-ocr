@@ -1,5 +1,4 @@
 import {
-  AbstractInputSuggest,
   App,
   Notice,
   Platform,
@@ -11,43 +10,7 @@ import {
 import Marker from './main';
 import { renderConverterSettings } from './utils/converterSettingsUtils';
 import { checkLocalOcr } from './local/localConverter';
-
-// 텍스트 입력란에 볼트 폴더 경로 자동완성을 붙이는 서제스트
-class FolderSuggest extends AbstractInputSuggest<TFolder> {
-  private textInputEl: HTMLInputElement;
-
-  constructor(app: App, inputEl: HTMLInputElement) {
-    super(app, inputEl);
-    this.textInputEl = inputEl;
-    // AbstractInputSuggest 는 타이핑할 때만 목록을 띄운다 — 빈 칸을 클릭만 해도 전체 폴더가 보이도록 input 을 한 번 흘린다
-    inputEl.addEventListener('focus', () => {
-      inputEl.dispatchEvent(new Event('input'));
-    });
-  }
-
-  getSuggestions(query: string): TFolder[] {
-    const lowerQuery = query.toLowerCase();
-    return this.app.vault
-      .getAllLoadedFiles()
-      .filter(
-        (f): f is TFolder =>
-          f instanceof TFolder && f.path !== '/' // 볼트 루트는 감시 대상에서 제외
-      )
-      .filter((f) => f.path.toLowerCase().includes(lowerQuery))
-      .sort((a, b) => a.path.localeCompare(b.path))
-      .slice(0, 50);
-  }
-
-  renderSuggestion(folder: TFolder, el: HTMLElement) {
-    el.setText(folder.path);
-  }
-
-  selectSuggestion(folder: TFolder) {
-    this.textInputEl.value = folder.path;
-    this.textInputEl.trigger('input'); // onChange 발화 → 설정 저장
-    this.close();
-  }
-}
+import { FolderSuggest } from './folder-suggest';
 
 // Templater 플러그인이 설정한 템플릿 폴더 경로 반환 (없으면 null)
 function getTemplaterFolder(app: App): string | null {
@@ -106,6 +69,9 @@ export interface MarkerSettings {
   removeHeaderFooter?: boolean;
   // 로컬 엔진: OCR 로 읽은 스캔 쪽의 원본 그림(JPEG)도 노트에 함께 넣기
   ocrPageImages?: boolean;
+  // 「컴퓨터에서 가져와 변환」 창이 마지막으로 쓴 폴더(볼트 맨 위면 '')와 원본 함께 넣기 선택
+  importFolder?: string;
+  importKeepOriginal?: boolean;
 }
 
 export const DEFAULT_SETTINGS: MarkerSettings = {
@@ -139,6 +105,8 @@ export const DEFAULT_SETTINGS: MarkerSettings = {
   ocrEnabled: true,
   removeHeaderFooter: false,
   ocrPageImages: true,
+  importFolder: '',
+  importKeepOriginal: false,
 };
 
 export class MarkerSettingTab extends PluginSettingTab {
@@ -160,7 +128,7 @@ export class MarkerSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName('변환 엔진')
       .setDesc(
-        '로컬: HWP·HWPX·PDF·DOCX·PPTX·XLSX를 이 컴퓨터 안에서 변환합니다. 무료이고 인터넷·API 키가 필요 없습니다. ' +
+        '로컬: HWP·HWPX·PDF·DOCX·PPTX·XLSX와 글자 파일(TXT·CSV·HTML)을 이 컴퓨터 안에서 변환합니다. 무료이고 인터넷·API 키가 필요 없습니다. ' +
           'Mistral: 유료 API로 변환합니다(스캔본 품질이 가장 좋음, API 키 필요).'
       )
       .addDropdown((dropdown) =>
@@ -202,8 +170,9 @@ export class MarkerSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName('스캔본·사진 글자 인식(OCR)')
       .setDesc(
-        `글자층이 없는 PDF 쪽(스캔본)과 그림 파일(png·jpg)을 이 컴퓨터의 내장 OCR로 읽습니다. 이 컴퓨터: ${ocrLabel}. ` +
-          '설치할 것은 없습니다. 윈도우는 한국어 "광학 문자 인식" 언어 기능이 있어야 합니다.'
+        `글자층이 없는 PDF 쪽(스캔본)과 그림 파일(png·jpg·webp·gif·bmp)을 이 컴퓨터의 내장 OCR로 읽습니다. 이 컴퓨터: ${ocrLabel}. ` +
+          '설치할 것은 없습니다. 윈도우는 한국어 "광학 문자 인식" 언어 기능이 있어야 합니다. ' +
+          '아이폰 사진(HEIC)과 TIFF 그림은 지금은 맥에서만 읽습니다.'
       )
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.ocrEnabled ?? true).onChange(async (value) => {
@@ -255,7 +224,9 @@ export class MarkerSettingTab extends PluginSettingTab {
       );
 
     containerEl.createEl('p', {
-      text: '옛 형식(.doc·.ppt)은 로컬로 변환할 수 없습니다 — 워드·파워포인트에서 .docx·.pptx로 다시 저장해 주세요.',
+      text:
+        '옛 형식(.doc·.ppt)은 로컬로 변환할 수 없습니다 — 워드·파워포인트에서 .docx·.pptx로 다시 저장해 주세요. ' +
+        '볼트 밖(바탕화면·다운로드 폴더 등)의 파일은 왼쪽 리본의 「컴퓨터에서 가져와 변환」이나 폴더 우클릭 메뉴로 바로 넣을 수 있습니다.',
       attr: { style: 'color: var(--text-muted); font-size: 0.9em;' },
     });
   }
@@ -465,6 +436,7 @@ export class MarkerSettingTab extends PluginSettingTab {
       .setName('감시 폴더')
       .setDesc(
         '이 폴더 바로 안에 새 파일(HWP·PDF·DOCX·이미지 등)이 들어오면 자동으로 MD 변환과 템플릿 적용까지 실행합니다. ' +
+          '파일이 다 들어올 때까지 기다렸다가 한 번에 하나씩 차례로 변환합니다. ' +
           (usesMistral
             ? 'Mistral 엔진은 파일을 넣는 즉시 API 요금이 발생하니 주의하세요. '
             : '') +

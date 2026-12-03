@@ -11,19 +11,91 @@ export interface ConversionResult {
   error?: string;
 }
 
+/**
+ * 변환할 대상 하나 — 볼트 안 파일이든 컴퓨터에서 고른 바깥 파일이든 같은 모양으로 다룬다.
+ * 변환기는 TFile 대신 이것만 본다.
+ */
+export interface ConversionSource {
+  /** 확장자를 포함한 원래 이름 (예: "강의안.pdf") */
+  name: string;
+  /** 결과 노트·그림 폴더 이름 (확장자 없음) */
+  basename: string;
+  /** 소문자 확장자 */
+  extension: string;
+  /** 바이트 수 */
+  size: number;
+  /** 결과 노트를 넣을 폴더 — 볼트 맨 위면 '', 아니면 'a/b/' 처럼 끝에 '/' */
+  folderPath: string;
+  read(): Promise<ArrayBuffer>;
+  /** 볼트 안 원본 파일 — 바깥에서 가져온 파일이면 없다(원본 이동·삭제는 이것이 있을 때만) */
+  vaultFile?: TFile;
+}
+
+/** 볼트 파일 → 변환 대상 (결과는 원본이 있던 폴더에) */
+export function sourceFromVaultFile(app: App, file: TFile): ConversionSource {
+  const parentPath = file.parent?.path;
+  return {
+    name: file.name,
+    basename: file.basename,
+    extension: file.extension.toLowerCase(),
+    size: file.stat.size,
+    folderPath: !parentPath || parentPath === '/' ? '' : parentPath + '/',
+    read: () => app.vault.readBinary(file),
+    vaultFile: file,
+  };
+}
+
+/** 결과 노트 경로 */
+export function targetMdPath(source: ConversionSource): string {
+  return source.folderPath + source.basename + '.md';
+}
+
+/** 파일 하나의 변환 결과를 호출한 쪽(일괄 변환·가져오기 창)에 돌려주는 기록 */
+export interface ConversionReport {
+  /** 실패했을 때 사용자에게 보일 이유 */
+  error?: string;
+  /** 변환은 됐지만 알릴 것(OCR 꺼짐 등) */
+  notes: string[];
+  /** 같은 이름 노트가 있어 사용자가 덮어쓰지 않기로 함 */
+  skipped?: boolean;
+}
+
 // 일괄 변환 시 개별 파일 동작 제어
 export interface ConvertOptions {
   // 덮어쓰기를 이미 일괄로 확인받았으면 true — 파일별 확인 다이얼로그 생략
   overwriteExisting?: boolean;
   // 변환 후 생성된 노트를 열지 여부 (일괄 변환에서는 false)
   openAfterConversion?: boolean;
+  // true 면 파일별 알림(Notice)을 띄우지 않는다 — 일괄 변환·가져오기 창이 진행 상황을 한곳에 보여 줄 때
+  quiet?: boolean;
+  // 진행 문구를 받을 곳 (quiet 일 때 알림 대신)
+  onStatus?: (message: string) => void;
+  // 실패 이유·알림을 받아 갈 기록
+  report?: ConversionReport;
+}
+
+/** 실패 처리 — 이유를 기록에 남기고, quiet 가 아니면 알림도 띄운다 */
+export function reportFailure(
+  options: ConvertOptions | undefined,
+  source: ConversionSource,
+  message: string
+): false {
+  if (options?.report) options.report.error = message;
+  if (!options?.quiet) new Notice(`변환 실패: ${source.name} — ${message}`, 8000);
+  return false;
+}
+
+/** 알림 — quiet 면 띄우지 않는다 */
+export function say(options: ConvertOptions | undefined, message: string, duration?: number): void {
+  if (options?.quiet) return;
+  new Notice(message, duration);
 }
 
 export interface Converter {
   convert(
     app: App,
     settings: MarkerSettings,
-    file: TFile,
+    source: ConversionSource,
     options?: ConvertOptions
   ): Promise<boolean>;
   testConnection(settings: MarkerSettings, silent?: boolean): Promise<boolean>;
@@ -36,7 +108,7 @@ import {
   createImageFiles,
   createMarkdownFile,
   deleteOriginalFile,
-  getConversionFolderPath,
+  ensureFolder,
 } from './utils/fileUtils';
 import { checkSettings } from './utils/settingsUtils';
 
@@ -44,7 +116,7 @@ export abstract class BaseConverter implements Converter {
   abstract convert(
     app: App,
     settings: MarkerSettings,
-    file: TFile,
+    source: ConversionSource,
     options?: ConvertOptions
   ): Promise<boolean>;
 
@@ -57,7 +129,7 @@ export abstract class BaseConverter implements Converter {
 
   protected async prepareConversion(
     settings: MarkerSettings,
-    file: TFile
+    source: ConversionSource
   ): Promise<string | null> {
     if (!checkSettings(settings)) {
       return null;
@@ -68,7 +140,7 @@ export abstract class BaseConverter implements Converter {
       return null;
     }
 
-    return getConversionFolderPath(file);
+    return source.folderPath;
   }
 
   protected async processConversionResult(
@@ -76,13 +148,12 @@ export abstract class BaseConverter implements Converter {
     settings: MarkerSettings,
     data: ConversionResult,
     folderPath: string,
-    originalFile: TFile,
+    source: ConversionSource,
     options?: ConvertOptions
   ): Promise<boolean> {
     try {
       if (!data || !data.success) {
-        new Notice(`변환 실패: ${data?.error || '알 수 없는 오류'}`);
-        return false;
+        return reportFailure(options, source, data?.error || '알 수 없는 오류');
       }
 
       await createConversionFolder(app, folderPath);
@@ -94,8 +165,9 @@ export abstract class BaseConverter implements Converter {
           settings,
           data.markdown,
           folderPath,
-          originalFile,
-          options?.openAfterConversion ?? true
+          source,
+          options?.openAfterConversion ?? true,
+          options?.quiet
         );
       }
 
@@ -106,49 +178,50 @@ export abstract class BaseConverter implements Converter {
       ) {
         let imageFolderPath = folderPath;
         if (settings.createAssetSubfolder) {
-          const subfolderPath = folderPath + originalFile.basename;
+          const subfolderPath = folderPath + source.basename;
           if (
             !(app.vault.getAbstractFileByPath(subfolderPath) instanceof TFolder)
           ) {
-            await app.vault.createFolder(subfolderPath);
+            await ensureFolder(app, subfolderPath);
           }
           imageFolderPath = subfolderPath + '/';
         }
-        await createImageFiles(
+        const failedImages = await createImageFiles(
           app,
-          settings,
           data.images,
           imageFolderPath,
-          originalFile
+          options?.quiet
         );
+        if (failedImages > 0) {
+          options?.report?.notes.push(`그림 ${failedImages}개를 저장하지 못했습니다.`);
+        }
       }
 
       // Process metadata if requested
       if (settings.writeMetadata && data.metadata) {
-        await addMetadataToMarkdownFile(
-          app,
-          data.metadata,
-          folderPath,
-          originalFile
-        );
+        await addMetadataToMarkdownFile(app, data.metadata, folderPath, source);
       }
 
-      // Handle original file based on settings
-      if (settings.movePDFtoFolder) {
+      // 원본 이동·삭제는 볼트 안 파일일 때만 — 컴퓨터에서 가져온 바깥 파일은 절대 건드리지 않는다
+      const originalFile = source.vaultFile;
+      if (originalFile && settings.movePDFtoFolder) {
         try {
           const newFilePath = folderPath + originalFile.name;
-          await app.vault.rename(originalFile, newFilePath);
+          if (newFilePath !== originalFile.path) {
+            await app.vault.rename(originalFile, newFilePath);
+          }
         } catch (error) {
           console.error(
             `Failed to move original file to folder: ${error.message}`,
             error
           );
-          new Notice('오류: 원본 파일을 대상 폴더로 이동하지 못했습니다');
+          say(options, '오류: 원본 파일을 대상 폴더로 이동하지 못했습니다');
+          options?.report?.notes.push('원본 파일을 대상 폴더로 옮기지 못했습니다.');
         }
       }
 
-      if (settings.deleteOriginal) {
-        await deleteOriginalFile(app, originalFile);
+      if (originalFile && settings.deleteOriginal) {
+        await deleteOriginalFile(app, originalFile, options?.quiet);
       }
       return true;
     } catch (error) {
@@ -157,12 +230,11 @@ export abstract class BaseConverter implements Converter {
         error.message,
         error.stack
       );
-      new Notice(
-        `오류: 변환 결과 처리 실패 - ${
-          error.message || '알 수 없는 오류'
-        }`
+      return reportFailure(
+        options,
+        source,
+        `변환 결과를 저장하지 못했습니다 — ${error.message || '알 수 없는 오류'}`
       );
-      return false;
     }
   }
 }

@@ -1,20 +1,52 @@
-import { App, Notice, Platform, TFile } from 'obsidian';
-import { BaseConverter, ConvertOptions } from '../converter';
+import { App, Notice, Platform } from 'obsidian';
+import {
+  BaseConverter,
+  ConversionSource,
+  ConvertOptions,
+  reportFailure,
+  say,
+  targetMdPath,
+} from '../converter';
 import { MarkerSettings } from '../settings';
 import { ConverterSettingDefinition } from '../utils/converterSettingsUtils';
-import { checkForExistingFiles, getConversionFolderPath } from '../utils/fileUtils';
+import { checkForExistingFiles } from '../utils/fileUtils';
 import { checkSettings } from '../utils/settingsUtils';
 import { applyTemplaterTemplate } from '../utils/templater';
+import { yieldToUi } from '../utils/yield';
 import { captureGlobals, restoreGlobals } from './globalsGuard';
 import type { OcrSupport } from './ocr/types';
+import { TEXT_EXTENSIONS, convertTextFormat } from './textFormats';
+import type { LocalConversionResult } from './types';
 
-/** 로컬 엔진이 변환하는 형식 */
-export const LOCAL_DOCUMENT_EXTENSIONS = ['pdf', 'hwp', 'hwpx', 'hml', 'docx', 'pptx', 'xlsx', 'xls'];
-export const LOCAL_IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg'];
-/** 옛 오피스 형식 — 로컬 변환 불가, 다시 저장 안내 */
+/**
+ * 로컬 엔진(kordoc)이 변환하는 문서 형식.
+ * kordoc 은 확장자가 아니라 파일 내용으로 형식을 알아보므로, 속이 같은 변형(매크로 문서·서식 파일·쇼)도 함께 받는다.
+ */
+export const LOCAL_DOCUMENT_EXTENSIONS = [
+  'pdf',
+  // 한글
+  'hwp', 'hwpx', 'hml', 'hwt',
+  // 워드
+  'docx', 'docm', 'dotx', 'dotm',
+  // 파워포인트
+  'pptx', 'pptm', 'ppsx', 'ppsm', 'potx', 'potm',
+  // 엑셀
+  'xlsx', 'xlsm', 'xltx', 'xltm', 'xls',
+];
+/** 그림(OCR) — heic·heif·tif·tiff 는 맥에서만 */
+export const LOCAL_IMAGE_EXTENSIONS = [
+  'png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'heic', 'heif', 'tif', 'tiff',
+];
+/** 글자 파일 — 무거운 엔진 없이 변환 */
+export const LOCAL_TEXT_EXTENSIONS = TEXT_EXTENSIONS;
+/** 옛 오피스 형식 — 로컬 변환 불가(다시 저장 안내). 이름만 옛 형식이고 속이 새 형식이면 변환된다 */
 export const LEGACY_OFFICE_EXTENSIONS = ['doc', 'ppt'];
 /** 이보다 큰 파일은 변환 전에 "시간이 걸린다"고 알린다 */
 const LARGE_FILE_MB = 30;
+/** 이보다 큰 파일은 변환하지 않는다 — 옵시디언이 멈추거나 메모리가 모자랄 수 있다 */
+const MAX_FILE_MB = 300;
+/** 글자 파일 상한 — 이보다 크면 노트로 열기 어렵다 */
+const MAX_TEXT_FILE_MB = 10;
 
 type EngineModule = typeof import('./engine');
 let enginePromise: Promise<EngineModule> | null = null;
@@ -46,84 +78,102 @@ export async function checkLocalOcr(): Promise<OcrSupport> {
   return engine.getOcrSupport(true);
 }
 
-const nextFrame = () => new Promise<void>((resolve) => window.setTimeout(resolve, 30));
 
 export class LocalConverter extends BaseConverter {
   async convert(
     app: App,
     settings: MarkerSettings,
-    file: TFile,
+    source: ConversionSource,
     options?: ConvertOptions
   ): Promise<boolean> {
-    if (!Platform.isDesktopApp) {
-      new Notice(
+    const extension = source.extension;
+    const isTextFormat = LOCAL_TEXT_EXTENSIONS.includes(extension);
+
+    // 글자 파일은 어느 기기에서나 되고, 나머지는 PC 전용(엔진이 Node 를 쓴다)
+    if (!isTextFormat && !Platform.isDesktopApp) {
+      return reportFailure(
+        options,
+        source,
         '로컬 변환은 PC(맥·윈도우)에서만 됩니다. 휴대폰·태블릿에서는 설정에서 Mistral 엔진을 고르거나 PC에서 변환해 주세요.'
       );
-      return false;
-    }
-
-    const extension = file.extension.toLowerCase();
-    if (LEGACY_OFFICE_EXTENSIONS.includes(extension)) {
-      new Notice(
-        `${file.name}: 옛 형식(.${extension})은 로컬 변환을 지원하지 않습니다. ` +
-          `${extension === 'doc' ? '워드' : '파워포인트'}에서 .${extension}x 로 다시 저장한 뒤 변환해 주세요.`,
-        8000
-      );
-      return false;
     }
 
     if (!checkSettings(settings)) return false;
-    const folderPath = await getConversionFolderPath(file);
+
+    const sizeMB = source.size / 1024 / 1024;
+    const limitMB = isTextFormat ? MAX_TEXT_FILE_MB : MAX_FILE_MB;
+    if (sizeMB > limitMB) {
+      return reportFailure(
+        options,
+        source,
+        `파일이 너무 큽니다(${Math.round(sizeMB)}MB). 이 형식은 ${limitMB}MB까지 변환할 수 있습니다.`
+      );
+    }
+
+    const folderPath = source.folderPath;
 
     // 일괄 변환에서 덮어쓰기를 이미 확인받았으면 파일별 다이얼로그 생략
     if (!options?.overwriteExisting) {
-      if (!(await checkForExistingFiles(app, folderPath, file))) {
+      if (!(await checkForExistingFiles(app, source))) {
+        if (options?.report) options.report.skipped = true;
         return true;
       }
     }
 
     // 큰 파일은 컴퓨터 안에서 처리하는 동안 옵시디언이 잠깐씩 멈출 수 있다(225쪽·144MB 책 PDF 실측 약 20초)
-    const sizeMB = file.stat.size / 1024 / 1024;
     if (sizeMB > LARGE_FILE_MB) {
-      new Notice(
-        `${file.name}: 큰 파일(${Math.round(sizeMB)}MB)이라 변환에 시간이 걸리고, 그동안 옵시디언이 잠깐씩 멈출 수 있습니다.`,
+      say(
+        options,
+        `${source.name}: 큰 파일(${Math.round(sizeMB)}MB)이라 변환에 시간이 걸리고, 그동안 옵시디언이 잠깐씩 멈출 수 있습니다.`,
         8000
       );
     }
 
-    const status = new Notice(`${file.name} 변환 준비 중…`, 0);
-    const setStatus = (message: string) => status.setMessage(`${file.name} — ${message}`);
+    const status = options?.quiet ? null : new Notice(`${source.name} 변환 준비 중…`, 0);
+    const setStatus = (message: string) => {
+      status?.setMessage(`${source.name} — ${message}`);
+      options?.onStatus?.(message);
+    };
     try {
-      await nextFrame(); // 안내 문구가 먼저 그려지게
-      const engine = await loadLocalEngine();
-      const bytes = await app.vault.readBinary(file);
-      const result = await engine.convertLocally(bytes, {
-        extension,
-        settings,
-        onStatus: setStatus,
-      });
+      setStatus('변환 준비 중…');
+      await yieldToUi(); // 안내 문구가 먼저 그려지게
+      const bytes = await source.read();
 
-      if (!result.success) {
-        new Notice(`변환 실패: ${file.name} — ${result.error || '알 수 없는 오류'}`, 8000);
-        return false;
+      let result: LocalConversionResult;
+      if (isTextFormat) {
+        result = convertTextFormat(bytes, extension);
+      } else {
+        const engine = await loadLocalEngine();
+        result = await engine.convertLocally(bytes, {
+          extension,
+          settings,
+          onStatus: setStatus,
+        });
       }
 
-      const ok = await this.processConversionResult(app, settings, result, folderPath, file, options);
+      if (!result.success) {
+        return reportFailure(options, source, result.error || '알 수 없는 오류');
+      }
+
+      setStatus('노트를 만드는 중…');
+      const ok = await this.processConversionResult(app, settings, result, folderPath, source, options);
       if (!ok) return false;
 
-      for (const note of result.notes) new Notice(note, 8000);
+      for (const note of result.notes) {
+        options?.report?.notes.push(note);
+        say(options, note, 8000);
+      }
 
       if (settings.templaterTemplate) {
-        await applyTemplaterTemplate(app, settings.templaterTemplate, folderPath + file.basename + '.md');
+        await applyTemplaterTemplate(app, settings.templaterTemplate, targetMdPath(source));
       }
       return true;
     } catch (error) {
-      console.error(`[A4P 문서 변환] ${file.path} 로컬 변환 오류:`, error);
+      console.error(`[A4P 문서 변환] ${source.name} 로컬 변환 오류:`, error);
       const message = error instanceof Error ? error.message : String(error);
-      new Notice(`변환 실패: ${file.name} — ${message}`, 8000);
-      return false;
+      return reportFailure(options, source, message);
     } finally {
-      status.hide();
+      status?.hide();
     }
   }
 

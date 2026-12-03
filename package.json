@@ -1,6 +1,6 @@
 {
 	"name": "obsidian-pdf-ocr",
-	"version": "0.8.0",
+	"version": "0.9.0",
 	"description": "HWP·PDF·DOCX·PPTX 등을 컴퓨터 안에서(무료·오프라인) 마크다운으로 변환 — kordoc 엔진 + 내장 OCR, 선택 시 Mistral OCR",
 	"main": "main.js",
 	"scripts": {

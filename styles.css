@@ -1,8 +1,163 @@
-/*
+/* A4P 문서 변환 */
 
-This CSS file will be included with your plugin, and
-available in the app when your plugin is enabled.
+/* ── 「컴퓨터에서 가져와 변환」 창 ── */
+.a4p-import-modal .a4p-import-hint {
+  color: var(--text-muted);
+  font-size: 0.9em;
+  margin-top: 0;
+}
 
-If your plugin does not need CSS, delete this file.
+.a4p-import-drop {
+  border: 2px dashed var(--background-modifier-border);
+  border-radius: 8px;
+  padding: 18px 12px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  transition: border-color 0.12s, background-color 0.12s;
+}
 
-*/
+.a4p-import-drop.is-dragover {
+  border-color: var(--interactive-accent);
+  background-color: var(--background-modifier-hover);
+}
+
+.a4p-import-drop.is-disabled {
+  opacity: 0.55;
+}
+
+.a4p-import-drop-text {
+  color: var(--text-muted);
+}
+
+.a4p-import-formats {
+  color: var(--text-faint);
+  font-size: 0.8em;
+  line-height: 1.4;
+}
+
+.a4p-import-list {
+  margin: 12px 0;
+  max-height: 240px;
+  overflow-y: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+}
+
+.a4p-import-empty {
+  color: var(--text-faint);
+  font-size: 0.9em;
+  padding: 14px;
+  text-align: center;
+}
+
+.a4p-import-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.a4p-import-item:last-child {
+  border-bottom: none;
+}
+
+.a4p-import-item-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.a4p-import-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.a4p-import-item-status {
+  color: var(--text-muted);
+  font-size: 0.82em;
+  overflow-wrap: anywhere;
+}
+
+.a4p-import-item-size {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: 0.82em;
+}
+
+.a4p-import-item-remove {
+  flex: 0 0 auto;
+  font-size: 0.82em;
+  padding: 2px 8px;
+  height: auto;
+}
+
+.a4p-import-item[data-state='ok'] .a4p-import-item-status {
+  color: var(--text-success);
+}
+
+.a4p-import-item[data-state='failed'] .a4p-import-item-status,
+.a4p-import-item[data-state='unsupported'] .a4p-import-item-status {
+  color: var(--text-error);
+}
+
+.a4p-import-item[data-state='running'] .a4p-import-item-status {
+  color: var(--text-accent);
+}
+
+.a4p-import-item[data-state='unsupported'] .a4p-import-item-name {
+  color: var(--text-faint);
+}
+
+.a4p-import-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+
+.a4p-import-label {
+  flex: 0 0 auto;
+}
+
+.a4p-import-folder {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.a4p-import-check {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.92em;
+}
+
+.a4p-import-summary {
+  min-height: 1.4em;
+  color: var(--text-muted);
+  font-size: 0.9em;
+}
+
+/* ── 일괄 변환 결과 창 ── */
+.a4p-result-list {
+  max-height: 260px;
+  overflow-y: auto;
+  padding-left: 1.2em;
+}
+
+.a4p-result-detail {
+  color: var(--text-muted);
+  font-size: 0.9em;
+  overflow-wrap: anywhere;
+}
+
+/* ── 일괄 변환 진행 알림의 취소 단추 ── */
+.a4p-notice-cancel {
+  margin-top: 6px;
+  font-size: 0.85em;
+  padding: 2px 10px;
+  height: auto;
+}

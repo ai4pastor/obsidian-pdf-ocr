@@ -1,75 +1,68 @@
-import { App, Notice, TFile, TFolder, base64ToArrayBuffer } from 'obsidian';
+import { App, Notice, TFile, TFolder, base64ToArrayBuffer, normalizePath } from 'obsidian';
 import { MarkerSettings } from '../settings';
 import { MarkerOkayCancelDialog } from '../modals';
+import { ConversionSource, targetMdPath } from '../converter';
 import { convertBibleReferences, unwrapLinksFromUnderline } from './bibleLinks';
+import { markSelfWrite } from './selfWrites';
 
-export async function getConversionFolderPath(
-  file: TFile,
-  existingPath?: string
-): Promise<string> {
-  // If a path is provided, use it directly
-  const folderPath = existingPath || calculateFolderPath(file);
-
-  return folderPath;
-}
-
-// MD 파일을 PDF가 있던 곳(부모 폴더)에 생성하기 위해 부모 디렉터리 경로 반환
-function calculateFolderPath(file: TFile): string {
-  const parentPath = file.parent?.path;
-  if (!parentPath || parentPath === '/') return '';
-  return parentPath + '/';
+/** 폴더가 없으면 만든다 — 여러 단계('a/b/c')도 위에서부터 차례로 */
+export async function ensureFolder(app: App, folderPath: string): Promise<void> {
+  const cleanPath = folderPath.replace(/\/+$/, '');
+  if (!cleanPath) return; // 볼트 맨 위
+  if (app.vault.getAbstractFileByPath(cleanPath) instanceof TFolder) return;
+  let current = '';
+  for (const part of cleanPath.split('/')) {
+    current = current ? `${current}/${part}` : part;
+    const existing = app.vault.getAbstractFileByPath(current);
+    if (existing instanceof TFolder) continue;
+    if (existing) throw new Error(`"${current}"은(는) 폴더가 아니라 파일입니다`);
+    try {
+      await app.vault.createFolder(current);
+    } catch (error) {
+      // 다른 작업이 방금 만들었으면 괜찮다
+      if (!(app.vault.getAbstractFileByPath(current) instanceof TFolder)) throw error;
+    }
+  }
 }
 
 export async function createConversionFolder(
   app: App,
   folderPath: string
 ): Promise<string> {
-  const cleanPath = folderPath.replace(/\/+$/, '');
-  if (!cleanPath) return folderPath; // 볼트 루트 — 별도 폴더 필요 없음
-  const folder = app.vault.getAbstractFileByPath(cleanPath);
-  if (!(folder instanceof TFolder)) {
-    await app.vault.createFolder(cleanPath);
-  }
+  await ensureFolder(app, folderPath);
   return folderPath;
 }
 
+/** 같은 이름의 노트가 이미 있으면 덮어쓸지 묻는다 — 없거나 덮어쓰기로 했으면 true */
 export async function checkForExistingFiles(
   app: App,
-  folderPath: string,
-  originalFile?: TFile
+  source: ConversionSource
 ): Promise<boolean> {
-  // PDF와 같은 이름의 MD 파일이 이미 있을 때만 덮어쓰기 확인
-  if (originalFile) {
-    const targetMdPath =
-      folderPath + originalFile.name.split('.').slice(0, -1).join('.') + '.md';
-    const existing = app.vault.getAbstractFileByPath(targetMdPath);
-    if (existing instanceof TFile) {
-      return new Promise((resolve) => {
-        new MarkerOkayCancelDialog(
-          app,
-          '동일한 이름의 마크다운 파일 존재',
-          `${targetMdPath} 파일이 이미 존재합니다. 덮어쓰시겠습니까?`,
-          resolve
-        ).open();
-      });
-    }
-    return true;
-  }
-
-  const existingFiles = app.vault
-    .getFiles()
-    .filter((file: { path: string }) => file.path.startsWith(folderPath));
-  if (existingFiles.length > 0) {
-    return new Promise((resolve) => {
-      new MarkerOkayCancelDialog(
-        app,
-        '기존 파일 발견',
-        '대상 폴더에 일부 파일이 이미 있습니다. 덮어쓰거나 통합하시겠습니까?',
-        resolve
-      ).open();
-    });
-  }
-  return true;
+  const mdPath = targetMdPath(source);
+  const existing = app.vault.getAbstractFileByPath(mdPath);
+  if (!(existing instanceof TFile)) return true;
+  return new Promise((resolve) => {
+    let answered = false;
+    const dialog = new MarkerOkayCancelDialog(
+      app,
+      '동일한 이름의 마크다운 파일 존재',
+      `${mdPath} 파일이 이미 존재합니다. 덮어쓰시겠습니까?`,
+      (result) => {
+        answered = true;
+        resolve(result);
+      }
+    );
+    // 버튼 없이 닫아도(X·ESC) 기다리던 변환이 멈춰 서지 않게 — "덮어쓰지 않음"으로 처리
+    const originalOnClose = dialog.onClose.bind(dialog);
+    dialog.onClose = () => {
+      originalOnClose();
+      if (!answered) {
+        answered = true;
+        resolve(false);
+      }
+    };
+    dialog.open();
+  });
 }
 
 // 이미지 데이터(base64 문자열 또는 바이트)를 정확한 길이의 ArrayBuffer 로
@@ -80,40 +73,27 @@ function toImageArrayBuffer(data: string | Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
+/** 추출한 그림을 저장한다. 저장하지 못한 그림 수를 돌려준다 */
 export async function createImageFiles(
   app: App,
-  settings: MarkerSettings,
   images: { [key: string]: string | Uint8Array },
   folderPath: string,
-  originalFile: TFile
-) {
+  quiet = false
+): Promise<number> {
   const totalImages = Object.keys(images).length;
   let processedImages = 0;
 
   for (const [imageName, imageData] of Object.entries(images)) {
     try {
-      // PDF 이름 폴더 안에 들어가므로 파일명에 PDF prefix 불필요
-      const newImageName = imageName;
+      const imagePath = normalizePath(folderPath + imageName);
       const imageArrayBuffer = toImageArrayBuffer(imageData);
-      // check if image already exists, if so, overwrite it
-      if (
-        app.vault.getAbstractFileByPath(folderPath + newImageName) instanceof
-        TFile
-      ) {
-        const file = app.vault.getAbstractFileByPath(folderPath + newImageName);
-        if (!(file instanceof TFile)) {
-          console.error(
-            `Invalid file reference for image: ${newImageName}`,
-            file
-          );
-          continue;
-        }
-        await app.vault.modifyBinary(file, imageArrayBuffer);
+      // 감시 폴더가 이 그림을 새 파일로 보고 다시 변환하지 않게 먼저 표시해 둔다
+      markSelfWrite(imagePath);
+      const existing = app.vault.getAbstractFileByPath(imagePath);
+      if (existing instanceof TFile) {
+        await app.vault.modifyBinary(existing, imageArrayBuffer);
       } else {
-        await app.vault.createBinary(
-          folderPath + newImageName,
-          imageArrayBuffer
-        );
+        await app.vault.createBinary(imagePath, imageArrayBuffer);
       }
       processedImages++;
     } catch (error) {
@@ -125,13 +105,16 @@ export async function createImageFiles(
     }
   }
 
-  if (processedImages === totalImages) {
-    new Notice(`이미지 ${totalImages}개 생성 완료`);
-  } else {
-    new Notice(
-      `이미지 ${totalImages}개 중 ${processedImages}개 생성 (일부 실패)`
-    );
+  if (!quiet) {
+    if (processedImages === totalImages) {
+      new Notice(`이미지 ${totalImages}개 생성 완료`);
+    } else {
+      new Notice(
+        `이미지 ${totalImages}개 중 ${processedImages}개 생성 (일부 실패)`
+      );
+    }
   }
+  return totalImages - processedImages;
 }
 
 export async function createMarkdownFile(
@@ -139,11 +122,12 @@ export async function createMarkdownFile(
   settings: MarkerSettings,
   markdown: string,
   folderPath: string,
-  originalFile: TFile,
-  openAfterConversion = true
+  source: ConversionSource,
+  openAfterConversion = true,
+  quiet = false
 ) {
   // basename 사용 — 파일명에 점이 있어도(예: "2026.07.07 설교.pdf") 이름이 잘리지 않음
-  const fileName = originalFile.basename + '.md';
+  const fileName = source.basename + '.md';
   const filePath = folderPath + fileName;
   let file: TFile;
 
@@ -151,7 +135,7 @@ export async function createMarkdownFile(
   // (한 줄에 그림이 여럿이어도 각각 바꾸고, 웹 주소·data URI·이미 경로가 붙은 링크는 그대로 둔다)
   if (settings.createAssetSubfolder) {
     // 공백·괄호는 마크다운 링크를 끊으므로 퍼센트 인코딩 (한글은 그대로 둬 읽기 쉽게)
-    const folderName = originalFile.basename
+    const folderName = source.basename
       .replace(/\s+/g, '%20')
       .replace(/\(/g, '%28')
       .replace(/\)/g, '%29');
@@ -182,7 +166,7 @@ export async function createMarkdownFile(
   } else {
     file = await app.vault.create(filePath, markdown);
   }
-  new Notice(`마크다운 파일 생성: ${fileName}`);
+  if (!quiet) new Notice(`마크다운 파일 생성: ${fileName}`);
   // 일괄 변환 시에는 파일마다 새 탭을 열지 않음
   if (openAfterConversion) {
     app.workspace.openLinkText(file.path, '', true);
@@ -193,9 +177,9 @@ export async function addMetadataToMarkdownFile(
   app: App,
   metadata: { [key: string]: any },
   folderPath: string,
-  originalFile: TFile
+  source: ConversionSource
 ) {
-  const fileName = originalFile.basename + '.md';
+  const fileName = source.basename + '.md';
   const filePath = folderPath + fileName;
   const file = app.vault.getAbstractFileByPath(filePath);
   if (file instanceof TFile) {
@@ -233,11 +217,34 @@ function generateFrontmatter(metadata: { [key: string]: any }): string {
   return frontmatter;
 }
 
-export async function deleteOriginalFile(app: App, file: TFile) {
+export async function deleteOriginalFile(app: App, file: TFile, quiet = false) {
   try {
     await app.fileManager.trashFile(file);
-    new Notice('원본 파일 삭제 완료');
+    if (!quiet) new Notice('원본 파일 삭제 완료');
   } catch (error) {
     console.error('Error deleting original file:', error);
   }
+}
+
+/**
+ * 컴퓨터에서 가져온 원본 파일을 볼트 폴더에 그대로 넣는다(사용자가 고른 경우에만).
+ * 같은 이름이 이미 있으면 덮어쓰지 않고 "이름 (2).pdf" 처럼 새 이름으로 넣는다. 넣은 경로를 돌려준다.
+ */
+export async function copyOriginalIntoVault(
+  app: App,
+  folderPath: string,
+  fileName: string,
+  bytes: ArrayBuffer
+): Promise<string> {
+  await ensureFolder(app, folderPath);
+  const dot = fileName.lastIndexOf('.');
+  const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
+  const ext = dot > 0 ? fileName.slice(dot) : '';
+  let path = normalizePath(folderPath + fileName);
+  for (let n = 2; app.vault.getAbstractFileByPath(path); n++) {
+    path = normalizePath(`${folderPath}${stem} (${n})${ext}`);
+  }
+  markSelfWrite(path);
+  await app.vault.createBinary(path, bytes);
+  return path;
 }

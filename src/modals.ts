@@ -142,3 +142,57 @@ export class MarkerSupportedLangsDialog extends Modal {
     contentEl.empty();
   }
 }
+
+export interface BatchResultRow {
+  name: string;
+  status: 'ok' | 'failed' | 'skipped' | 'cancelled';
+  /** 실패 이유 또는 알릴 것 */
+  detail?: string;
+}
+
+// 일괄 변환 결과 — 실패한 파일과 까닭, 알릴 것을 한 창에 모아 보여 준다
+export class BatchResultModal extends Modal {
+  constructor(app: App, private summary: string, private rows: BatchResultRow[]) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.addClass('a4p-result-modal');
+    contentEl.createEl('h2', { text: '변환 결과' });
+    contentEl.createEl('p', { text: this.summary });
+
+    const groups: { title: string; status: BatchResultRow['status'][]; onlyWithDetail?: boolean }[] = [
+      { title: '변환하지 못한 파일', status: ['failed'] },
+      { title: '변환했지만 확인할 것', status: ['ok'], onlyWithDetail: true },
+      { title: '변환하지 않은 파일', status: ['skipped', 'cancelled'] },
+    ];
+    for (const group of groups) {
+      const rows = this.rows.filter(
+        (row) => group.status.includes(row.status) && (!group.onlyWithDetail || !!row.detail)
+      );
+      if (rows.length === 0) continue;
+      contentEl.createEl('h3', { text: `${group.title} (${rows.length})` });
+      const list = contentEl.createEl('ul', { cls: 'a4p-result-list' });
+      for (const row of rows) {
+        const item = list.createEl('li');
+        item.createEl('strong', { text: row.name });
+        const detail =
+          row.detail ||
+          (row.status === 'cancelled' ? '취소됨' : row.status === 'skipped' ? '건너뜀' : '');
+        if (detail) item.createEl('div', { text: detail, cls: 'a4p-result-detail' });
+      }
+    }
+
+    const buttonContainer = contentEl.createEl('div', {
+      attr: { class: 'modal-button-container' },
+    });
+    buttonContainer
+      .createEl('button', { text: '닫기', attr: { class: 'mod-cta' } })
+      .addEventListener('click', () => this.close());
+  }
+
+  onClose() {
+    this.contentEl.empty();
+  }
+}
