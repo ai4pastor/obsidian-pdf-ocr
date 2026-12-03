@@ -291,8 +291,15 @@ export default class Marker extends Plugin {
         const added =
           (after.match(/\[\[/g)?.length ?? 0) -
           (before.match(/\[\[/g)?.length ?? 0);
+        // 링크를 감싸 편집 화면에서 링크가 안 눌리던 밑줄(<u>) 정리 수
+        const unwrapped =
+          (before.match(/<u>/g)?.length ?? 0) -
+          (after.match(/<u>/g)?.length ?? 0);
         editor.setValue(after);
-        new Notice(`성경 구절 wikilink ${added}개 변환 완료`);
+        const parts: string[] = [];
+        if (added > 0) parts.push(`성경 구절 wikilink ${added}개 변환`);
+        if (unwrapped > 0) parts.push(`링크를 감싼 밑줄 ${unwrapped}곳 정리`);
+        new Notice(`${parts.join(' · ') || '정리'} 완료`);
       },
     });
   }

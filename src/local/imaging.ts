@@ -29,6 +29,23 @@ function releaseCanvas(canvas: HTMLCanvasElement) {
   canvas.height = 0;
 }
 
+/** 노트에 넣을 그림 — 긴 변을 longSide 이하로 줄인 JPEG(품질 0.85). 스캔 쪽 PNG(수 MB)보다 훨씬 가볍다 */
+async function downscaledJpeg(source: HTMLCanvasElement, longSide: number): Promise<Uint8Array> {
+  const ratio = Math.min(1, longSide / Math.max(source.width, source.height));
+  const { canvas, ctx } = whiteCanvas(source.width * ratio, source.height * ratio);
+  try {
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.85)
+    );
+    if (!blob) throw new Error('쪽 그림을 JPEG로 만들지 못했습니다');
+    return new Uint8Array(await blob.arrayBuffer());
+  } finally {
+    releaseCanvas(canvas);
+  }
+}
+
 const IMAGE_MIME: Record<string, string> = {
   png: 'image/png',
   jpg: 'image/jpeg',
@@ -83,7 +100,14 @@ export class PdfPageRenderer {
     return this.doc.numPages;
   }
 
-  async renderPng(pageNumber: number, maxSide: number): Promise<Uint8Array> {
+  /**
+   * 쪽을 그려 OCR 용 PNG 를 만든다. embedLongSide 를 주면 노트에 넣을 JPEG(긴 변 embedLongSide)도 같은 그림에서 만든다.
+   */
+  async renderPage(
+    pageNumber: number,
+    maxSide: number,
+    embedLongSide?: number
+  ): Promise<{ png: Uint8Array; jpeg?: Uint8Array }> {
     const page = await this.doc.getPage(pageNumber);
     try {
       const base = page.getViewport({ scale: 1 });
@@ -92,7 +116,9 @@ export class PdfPageRenderer {
       const { canvas, ctx } = whiteCanvas(viewport.width, viewport.height);
       try {
         await page.render({ canvasContext: ctx, viewport }).promise;
-        return await canvasToPng(canvas);
+        const png = await canvasToPng(canvas);
+        const jpeg = embedLongSide ? await downscaledJpeg(canvas, embedLongSide) : undefined;
+        return { png, jpeg };
       } finally {
         releaseCanvas(canvas);
       }

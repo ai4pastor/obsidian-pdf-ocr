@@ -104,6 +104,8 @@ export interface MarkerSettings {
   ocrEnabled?: boolean;
   // 로컬 엔진: PDF 쪽마다 반복되는 머리글·바닥글(쪽 번호 등) 지우기
   removeHeaderFooter?: boolean;
+  // 로컬 엔진: OCR 로 읽은 스캔 쪽의 원본 그림(JPEG)도 노트에 함께 넣기
+  ocrPageImages?: boolean;
 }
 
 export const DEFAULT_SETTINGS: MarkerSettings = {
@@ -136,6 +138,7 @@ export const DEFAULT_SETTINGS: MarkerSettings = {
   conversionEngine: 'local',
   ocrEnabled: true,
   removeHeaderFooter: false,
+  ocrPageImages: true,
 };
 
 export class MarkerSettingTab extends PluginSettingTab {
@@ -225,6 +228,19 @@ export class MarkerSettingTab extends PluginSettingTab {
             btn.setDisabled(false);
             btn.setButtonText('OCR 점검');
           }
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('스캔 쪽 원본 그림도 넣기')
+      .setDesc(
+        'OCR로 읽은 스캔 쪽은 원본 쪽 그림(JPEG)을 글 위에 함께 넣습니다. 영수증·증명서처럼 생김새가 중요한 문서에 좋습니다. ' +
+          '끄면 글만 넣습니다(쪽이 많은 책 스캔은 꺼 두면 가볍습니다).'
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.ocrPageImages ?? true).onChange(async (value) => {
+          this.plugin.settings.ocrPageImages = value;
+          await this.plugin.saveSettings();
         })
       );
 

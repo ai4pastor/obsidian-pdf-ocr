@@ -1,7 +1,7 @@
 import { App, Notice, TFile, TFolder, base64ToArrayBuffer } from 'obsidian';
 import { MarkerSettings } from '../settings';
 import { MarkerOkayCancelDialog } from '../modals';
-import { convertBibleReferences } from './bibleLinks';
+import { convertBibleReferences, unwrapLinksFromUnderline } from './bibleLinks';
 
 export async function getConversionFolderPath(
   file: TFile,
@@ -172,6 +172,8 @@ export async function createMarkdownFile(
   if (settings.bibleLinkConvert ?? true) {
     markdown = convertBibleReferences(markdown);
   }
+  // 링크가 든 밑줄 태그는 벗긴다 — 그대로 두면 편집 화면(Live Preview)에서 링크가 눌리지 않음
+  markdown = unwrapLinksFromUnderline(markdown);
 
   const existingFile = app.vault.getAbstractFileByPath(filePath);
   if (existingFile instanceof TFile) {

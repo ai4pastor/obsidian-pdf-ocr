@@ -74,6 +74,17 @@ function expandRange(
   return links.join(' ');
 }
 
+// 밑줄 태그(<u>…</u>) 안에 위키링크가 있으면 옵시디언 편집 화면(Live Preview)이 그 줄을 HTML 덩어리로 그려
+// 링크가 눌리지 않는다. 링크가 든 밑줄은 태그만 벗긴다(글은 그대로).
+// (PDF 원본에서 성경 구절에 밑줄을 친 경우 kordoc 이 <u>사무엘하 12:5-6</u> 으로 내보낸다)
+// 위키링크([[…]])·마크다운 링크([글](주소))가 든 밑줄만 대상 — 링크 없는 밑줄(빈칸 채우기 등)은 그대로 둔다
+const UNDERLINE_WITH_LINK =
+  /<u>((?:(?!<\/?u>)[\s\S])*?(?:\[\[|\]\()(?:(?!<\/?u>)[\s\S])*?)<\/u>/g;
+
+export function unwrapLinksFromUnderline(text: string): string {
+  return text.replace(UNDERLINE_WITH_LINK, '$1');
+}
+
 export function convertBibleReferences(text: string): string {
   let result = text;
 
@@ -99,5 +110,5 @@ export function convertBibleReferences(text: string): string {
       )
   );
 
-  return result;
+  return unwrapLinksFromUnderline(result);
 }

@@ -13,13 +13,17 @@ export function getDocument(src) {
 		!ArrayBuffer.isView(src) &&
 		!(src instanceof ArrayBuffer) &&
 		!(typeof URL !== 'undefined' && src instanceof URL);
-	if (isParamsObject && !src.CMapReaderFactory) {
-		src = {
-			...src,
-			CMapReaderFactory: EmbeddedCMapReaderFactory,
-			cMapUrl: 'a4p-embedded-cmaps/',
-			cMapPacked: true,
-		};
+	if (isParamsObject) {
+		src = { ...src };
+		if (!src.CMapReaderFactory) {
+			src.CMapReaderFactory = EmbeddedCMapReaderFactory;
+			src.cMapUrl = 'a4p-embedded-cmaps/';
+			src.cMapPacked = true;
+		}
+		// 옵시디언(브라우저 방식)에서는 pdf.js 가 그림을 날것 픽셀 대신 ImageBitmap 으로 넘기는데,
+		// kordoc 은 날것 픽셀(img.data)만 읽어 PDF 속 그림을 모두 건너뛴다 → Node 와 같게 끈다
+		if (typeof src.isOffscreenCanvasSupported !== 'boolean') src.isOffscreenCanvasSupported = false;
+		if (typeof src.isImageDecoderSupported !== 'boolean') src.isImageDecoderSupported = false;
 	}
 	return originalGetDocument(src);
 }
