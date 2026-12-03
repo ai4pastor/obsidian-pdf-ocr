@@ -10,7 +10,7 @@
 //  --vault <이름>   옵시디언 볼트 이름 (기본: 환경변수 A4P_TEST_VAULT 또는 obsidian_dev_vault)
 //  --deploy         시험 전에 지금 빌드(main.js·manifest.json·styles.css)를 볼트 플러그인 폴더에 넣는다
 //  --docs <폴더>    실제 문서(hwp·hwpx·pdf 등)가 든 폴더 — 있으면 그 파일들도 가져오기 시험에 넣는다
-//  --only <묶음>    쉼표로 고른 묶음만: import,watch,batch,templater,hidden,viewer
+//  --only <묶음>    쉼표로 고른 묶음만: import,watch,batch,meta,rename,pages,photos,templater,hidden,viewer
 //  --keep           시험 자료 임시 폴더를 지우지 않고 남긴다
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';

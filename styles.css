@@ -172,3 +172,38 @@
   color: var(--text-faint);
   font-size: 0.85em;
 }
+
+/* ── 가져오기 창: PDF 쪽 범위 · 사진 합치기 ── */
+.a4p-import-pages,
+.a4p-import-merge-name {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.a4p-import-row-hint {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: 0.82em;
+}
+
+/* ── 같은 이름 노트 확인 · PDF 쪽 범위 창 ── */
+.a4p-modal-hint,
+.a4p-existing-options {
+  color: var(--text-muted);
+  font-size: 0.9em;
+}
+
+.a4p-existing-options {
+  padding-left: 1.2em;
+}
+
+.a4p-pages-input {
+  width: 100%;
+}
+
+.a4p-pages-message {
+  min-height: 1.4em;
+  margin-top: 6px;
+  color: var(--text-error);
+  font-size: 0.9em;
+}

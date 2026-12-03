@@ -1,10 +1,12 @@
 import { App, Modal, Notice, Platform, TFile, TFolder } from 'obsidian';
 import type Marker from './main';
-import { ConversionSource, targetMdPath } from './converter';
+import { ConversionSource } from './converter';
 import { FolderSuggest } from './folder-suggest';
+import { LOCAL_IMAGE_EXTENSIONS } from './local/localConverter';
 import { BatchOverwriteChoice, MarkerBatchOverwriteDialog } from './modals';
-import { copyOriginalIntoVault } from './utils/fileUtils';
+import { copyOriginalIntoVault, noteExists, renameCollidingSources } from './utils/fileUtils';
 import { cleanFolderPath, formatSize, sanitizeNoteName, splitFileName } from './utils/names';
+import { PageRange, parsePageRange } from './utils/pageRange';
 
 /** 한 번에 받는 파일 수 상한 */
 const MAX_FILES = 200;
@@ -63,6 +65,15 @@ interface ImportItem {
   statusEl?: HTMLElement;
 }
 
+/** 변환 한 건 — 보통은 파일 하나, 사진을 합칠 때는 여러 장이 한 건이 된다 */
+interface ImportJob {
+  source: ConversionSource;
+  items: ImportItem[];
+}
+
+const isImageItem = (item: ImportItem) => LOCAL_IMAGE_EXTENSIONS.includes(item.extension);
+const byName = (a: ImportItem, b: ImportItem) => a.name.localeCompare(b.name, 'ko', { numeric: true });
+
 const STATE_LABEL: Record<ItemState, string> = {
   waiting: '대기',
   unsupported: '지원하지 않는 형식',
@@ -84,6 +95,17 @@ export class ImportModal extends Modal {
 
   private folderInput!: HTMLInputElement;
   private keepOriginalInput!: HTMLInputElement;
+  // PDF 쪽 범위 — 목록에 PDF 가 있을 때만 보인다
+  private pagesRow!: HTMLElement;
+  private pagesInput!: HTMLInputElement;
+  // 사진 합치기 — 목록에 그림이 2장 이상일 때만 보인다
+  private mergeRow!: HTMLElement;
+  private mergeInput!: HTMLInputElement;
+  private mergeLabelEl!: HTMLElement;
+  private mergeNameRow!: HTMLElement;
+  private mergeNameInput!: HTMLInputElement;
+  /** 합친 노트 이름을 사용자가 직접 고쳤는가 — 고쳤으면 기본값으로 덮어쓰지 않는다 */
+  private mergeNameEdited = false;
   private fileInput!: HTMLInputElement;
   private folderPickInput!: HTMLInputElement;
   private pickFolderButton!: HTMLButtonElement;
@@ -178,6 +200,34 @@ export class ImportModal extends Modal {
     this.keepOriginalInput = keepLabel.createEl('input', { attr: { type: 'checkbox' } });
     this.keepOriginalInput.checked = !!this.plugin.settings.importKeepOriginal;
     keepLabel.createSpan({ text: ' 원본 파일도 같은 폴더에 넣기 (끄면 변환한 노트와 그림만 넣습니다)' });
+
+    // ── PDF 일부 쪽만 ──
+    this.pagesRow = contentEl.createDiv({ cls: 'a4p-import-row a4p-import-pages-row' });
+    this.pagesRow.createEl('label', { text: 'PDF 쪽 범위', cls: 'a4p-import-label' });
+    this.pagesInput = this.pagesRow.createEl('input', {
+      attr: { type: 'text', placeholder: '비우면 전체 · 예: 10-35 또는 1-3, 5', spellcheck: 'false' },
+      cls: 'a4p-import-pages',
+    });
+    this.pagesRow.createSpan({ cls: 'a4p-import-row-hint', text: '목록의 PDF에만 적용' });
+
+    // ── 사진 여러 장을 한 노트로 ──
+    this.mergeRow = contentEl.createDiv({ cls: 'a4p-import-row' });
+    const mergeLabel = this.mergeRow.createEl('label', { cls: 'a4p-import-check' });
+    this.mergeInput = mergeLabel.createEl('input', {
+      attr: { type: 'checkbox' },
+      cls: 'a4p-import-merge',
+    });
+    this.mergeLabelEl = mergeLabel.createSpan();
+    this.mergeInput.addEventListener('change', () => this.renderControls());
+    this.mergeNameRow = contentEl.createDiv({ cls: 'a4p-import-row' });
+    this.mergeNameRow.createEl('label', { text: '합친 노트 이름', cls: 'a4p-import-label' });
+    this.mergeNameInput = this.mergeNameRow.createEl('input', {
+      attr: { type: 'text', spellcheck: 'false' },
+      cls: 'a4p-import-merge-name',
+    });
+    this.mergeNameInput.addEventListener('input', () => {
+      this.mergeNameEdited = this.mergeNameInput.value.trim() !== '';
+    });
 
     // ── 요약·버튼 ──
     this.summaryEl = contentEl.createDiv({ cls: 'a4p-import-summary' });
@@ -446,6 +496,30 @@ export class ImportModal extends Modal {
     this.pickFolderButton.disabled = !selecting;
     this.folderInput.disabled = !selecting;
     this.keepOriginalInput.disabled = !selecting;
+    // 쪽 범위·합치기는 끝난 뒤에도 「다시 시도」할 파일이 있으면 고칠 수 있다
+    // (예: 쪽 범위가 쪽수를 넘어 실패한 PDF — 범위를 고쳐 다시 시도)
+    const adjustable = selecting || (this.phase === 'done' && retryable > 0);
+    this.pagesInput.disabled = !adjustable;
+    this.mergeInput.disabled = !adjustable;
+    this.mergeNameInput.disabled = !adjustable;
+    if (adjustable) {
+      // 이번에 변환할 파일(고르는 중이면 대기 중인 것, 끝난 뒤면 다시 시도할 것)을 보고 보임·숨김을 정한다.
+      // 변환 중에는 고른 그대로 보여 준다
+      const waiting = this.items.filter(
+        (item) =>
+          item.supported &&
+          (selecting ? item.state === 'waiting' : item.state === 'failed' || item.state === 'cancelled')
+      );
+      this.pagesRow.toggle(waiting.some((item) => item.extension === 'pdf'));
+      const images = waiting.filter(isImageItem).sort(byName);
+      const canMerge = images.length >= 2;
+      this.mergeRow.toggle(canMerge);
+      this.mergeLabelEl.setText(` 사진·그림 ${images.length}장을 한 노트로 합치기 (이름순으로 이어 붙입니다)`);
+      this.mergeNameRow.toggle(canMerge && this.mergeInput.checked);
+      if (canMerge && !this.mergeNameEdited) {
+        this.mergeNameInput.value = sanitizeNoteName(splitFileName(images[0].name).basename);
+      }
+    }
 
     // 끝난 뒤에는 실패·취소한 파일이 있을 때만 「다시 시도」 단추로 남긴다
     this.startButton.style.display = this.phase === 'done' && retryable === 0 ? 'none' : '';
@@ -496,35 +570,54 @@ export class ImportModal extends Modal {
     const folderPath = folder ? folder + '/' : '';
     const keepOriginal = this.keepOriginalInput.checked;
 
-    let targets = this.items.filter((item) => item.supported && item.state === 'waiting');
+    const targets = this.items.filter((item) => item.supported && item.state === 'waiting');
     if (targets.length === 0) return;
 
-    let sources = targets.map((item) => this.toSource(item, folderPath));
-    this.plugin.makeBasenamesUnique(sources);
+    // PDF 쪽 범위 — 목록에 PDF 가 있을 때만 본다
+    let pageRange: PageRange | null = null;
+    if (targets.some((item) => item.extension === 'pdf') && this.pagesInput.value.trim()) {
+      const parsed = parsePageRange(this.pagesInput.value);
+      if (!parsed.ok) {
+        new Notice(`PDF 쪽 범위: ${parsed.error}`, 8000);
+        this.pagesInput.focus();
+        return;
+      }
+      pageRange = parsed.range;
+      if (pageRange && this.plugin.settings.conversionEngine === 'mistral') {
+        new Notice(
+          '쪽 범위 변환은 로컬 엔진에서만 됩니다. 쪽 범위를 비우거나, 설정에서 변환 엔진을 「로컬」로 바꿔 주세요.',
+          8000
+        );
+        return;
+      }
+    }
+
+    let jobs = this.buildJobs(targets, folderPath, pageRange);
+    this.plugin.makeBasenamesUnique(jobs.map((job) => job.source));
 
     // 같은 이름의 노트가 이미 있으면 한 번만 묻는다
-    const collides = (source: ConversionSource) =>
-      this.app.vault.getAbstractFileByPath(targetMdPath(source)) instanceof TFile;
-    const collisionCount = sources.filter(collides).length;
+    const collides = (job: ImportJob) => noteExists(this.app, job.source);
+    const collisionCount = jobs.filter(collides).length;
     if (collisionCount > 0) {
       const choice = await new Promise<BatchOverwriteChoice>((resolve) =>
         new MarkerBatchOverwriteDialog(this.app, collisionCount, resolve).open()
       );
       if (choice === 'cancel') return;
+      // 새 이름으로 — 있던 노트는 그대로 두고 「이름 2」처럼 번호를 붙여 만든다
+      if (choice === 'rename') renameCollidingSources(this.app, jobs.map((job) => job.source));
       if (choice === 'skip') {
-        const kept: ImportItem[] = [];
-        const keptSources: ConversionSource[] = [];
-        targets.forEach((item, index) => {
-          if (collides(sources[index])) {
+        const kept: ImportJob[] = [];
+        for (const job of jobs) {
+          if (!collides(job)) {
+            kept.push(job);
+            continue;
+          }
+          for (const item of job.items) {
             item.state = 'skipped';
             item.detail = '같은 이름의 노트가 이미 있음';
-          } else {
-            kept.push(item);
-            keptSources.push(sources[index]);
           }
-        });
-        targets = kept;
-        sources = keptSources;
+        }
+        jobs = kept;
       }
     }
 
@@ -536,53 +629,97 @@ export class ImportModal extends Modal {
     this.phase = 'running';
     this.cancelRequested = false;
     this.render();
-    if (targets.length === 0) {
+    if (jobs.length === 0) {
       this.finish();
       return;
     }
     this.summaryEl.setText(
-      this.plugin.isBusy() ? '앞선 변환이 끝나기를 기다리는 중…' : `0/${targets.length} 변환 중…`
+      this.plugin.isBusy() ? '앞선 변환이 끝나기를 기다리는 중…' : `0/${jobs.length} 변환 중…`
     );
 
     let done = 0;
-    await this.plugin.runBatch(sources, {
-      openAfterConversion: sources.length === 1,
-      isCancelled: () => this.cancelRequested,
-      onItemStart: (index) => {
-        const item = targets[index];
-        item.state = 'running';
-        item.detail = '';
-        this.renderItemStatus(item);
-        item.rowEl?.scrollIntoView({ block: 'nearest' });
-        if (!this.cancelRequested) {
-          this.summaryEl.setText(`${done + 1}/${targets.length} 변환 중…`);
-        }
-      },
-      onItemStatus: (index, message) => {
-        const item = targets[index];
-        item.detail = message;
-        this.renderItemStatus(item);
-      },
-      afterItem: async (index, source, ok) => {
-        if (!ok || !keepOriginal) return undefined;
-        try {
-          const bytes = await targets[index].incoming.read();
-          await copyOriginalIntoVault(this.app, folderPath, source.name, bytes);
-          return undefined;
-        } catch (error) {
-          console.error('[A4P 문서 변환] 원본 넣기 실패:', error);
-          return '원본 파일은 볼트에 넣지 못했습니다.';
-        }
-      },
-      onItemDone: (index, result) => {
-        const item = targets[index];
-        item.state = result.status;
-        item.detail = result.status === 'failed' ? result.error || '알 수 없는 오류' : result.notes.join(' ');
-        this.renderItemStatus(item);
-        done++;
-      },
-    });
+    await this.plugin.runBatch(
+      jobs.map((job) => job.source),
+      {
+        openAfterConversion: jobs.length === 1,
+        isCancelled: () => this.cancelRequested,
+        onItemStart: (index) => {
+          for (const item of jobs[index].items) {
+            item.state = 'running';
+            item.detail = '';
+            this.renderItemStatus(item);
+          }
+          jobs[index].items[0].rowEl?.scrollIntoView({ block: 'nearest' });
+          if (!this.cancelRequested) {
+            this.summaryEl.setText(`${done + 1}/${jobs.length} 변환 중…`);
+          }
+        },
+        onItemStatus: (index, message) => {
+          for (const item of jobs[index].items) {
+            item.detail = message;
+            this.renderItemStatus(item);
+          }
+        },
+        afterItem: async (index, _source, ok) => {
+          if (!ok || !keepOriginal) return undefined;
+          let failed = 0;
+          for (const item of jobs[index].items) {
+            try {
+              const bytes = await item.incoming.read();
+              await copyOriginalIntoVault(this.app, folderPath, this.originalName(item), bytes);
+            } catch (error) {
+              console.error('[A4P 문서 변환] 원본 넣기 실패:', error);
+              failed++;
+            }
+          }
+          if (failed === 0) return undefined;
+          return jobs[index].items.length > 1
+            ? `원본 ${failed}개는 볼트에 넣지 못했습니다.`
+            : '원본 파일은 볼트에 넣지 못했습니다.';
+        },
+        onItemDone: (index, result) => {
+          const job = jobs[index];
+          const merged = job.items.length > 1;
+          const detail =
+            result.status === 'failed' ? result.error || '알 수 없는 오류' : result.notes.join(' ');
+          job.items.forEach((item, position) => {
+            item.state = result.status;
+            // 합친 사진은 첫 장에만 알릴 것을 적고, 나머지는 어느 노트로 갔는지만 적는다
+            item.detail =
+              merged && result.status === 'ok'
+                ? position === 0
+                  ? `「${job.source.basename}」 노트로 합침 — ${detail}`
+                  : `「${job.source.basename}」 노트로 합침`
+                : detail;
+            this.renderItemStatus(item);
+          });
+          done++;
+        },
+      }
+    );
     this.finish();
+  }
+
+  /**
+   * 고른 파일을 변환 건으로 묶는다. 「사진·그림을 한 노트로 합치기」를 켰고 그림이 2장 이상이면
+   * 그림들은 이름순으로 한 건이 되고(목록에서 첫 그림이 있던 자리에), 나머지는 파일마다 한 건이다.
+   */
+  private buildJobs(targets: ImportItem[], folderPath: string, pageRange: PageRange | null): ImportJob[] {
+    const images = this.mergeInput.checked ? targets.filter(isImageItem).sort(byName) : [];
+    const merging = images.length >= 2 ? new Set(images) : new Set<ImportItem>();
+    const jobs: ImportJob[] = [];
+    let mergedAdded = false;
+    for (const item of targets) {
+      if (merging.has(item)) {
+        if (!mergedAdded) {
+          jobs.push({ source: this.toMergedSource(images, folderPath), items: images });
+          mergedAdded = true;
+        }
+        continue;
+      }
+      jobs.push({ source: this.toSource(item, folderPath, pageRange), items: [item] });
+    }
+    return jobs;
   }
 
   /** 실패했거나 취소된 파일만 다시 변환한다(이미 된 파일은 그대로 둔다) */
@@ -617,16 +754,44 @@ export class ImportModal extends Modal {
     this.summaryEl.setText(summary);
   }
 
-  private toSource(item: ImportItem, folderPath: string): ConversionSource {
-    const { basename } = splitFileName(item.name);
-    const cleanBase = sanitizeNoteName(basename);
+  /** 볼트에 넣을 원본 파일 이름(다듬은 것) */
+  private originalName(item: ImportItem): string {
+    const cleanBase = sanitizeNoteName(splitFileName(item.name).basename);
+    return item.extension ? `${cleanBase}.${item.extension}` : cleanBase;
+  }
+
+  private toSource(item: ImportItem, folderPath: string, pageRange: PageRange | null = null): ConversionSource {
+    const cleanBase = sanitizeNoteName(splitFileName(item.name).basename);
+    // PDF 일부 쪽만 변환하면 노트 이름에 범위를 붙인다 — 전체 변환본을 덮어쓰지 않게
+    const pages = pageRange && item.extension === 'pdf' ? pageRange : undefined;
     return {
-      name: item.extension ? `${cleanBase}.${item.extension}` : cleanBase,
-      basename: cleanBase,
+      name: this.originalName(item),
+      basename: pages ? `${cleanBase} (${pages.label}쪽)` : cleanBase,
       extension: item.extension,
       size: item.incoming.size,
       folderPath,
       read: () => item.incoming.read(),
+      pages,
+    };
+  }
+
+  /** 사진·그림 여러 장을 한 노트로 합치는 변환 대상 */
+  private toMergedSource(images: ImportItem[], folderPath: string): ConversionSource {
+    const fallback = splitFileName(images[0].name).basename;
+    const basename = sanitizeNoteName(this.mergeNameInput.value.trim() || fallback);
+    return {
+      name: `${images[0].name} 외 ${images.length - 1}장`,
+      basename,
+      extension: images[0].extension,
+      size: images.reduce((sum, item) => sum + item.incoming.size, 0),
+      folderPath,
+      read: () => images[0].incoming.read(),
+      parts: images.map((item) => ({
+        name: item.name,
+        extension: item.extension,
+        size: item.incoming.size,
+        read: () => item.incoming.read(),
+      })),
     };
   }
 }

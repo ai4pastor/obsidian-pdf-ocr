@@ -5,7 +5,7 @@
 ```bash
 npm run build
 npm run dev-test -- --deploy          # 지금 빌드를 개발 볼트에 넣고 전체 시험
-npm run dev-test -- --only import     # 묶음 하나만 (import,watch,batch,templater,hidden,viewer)
+npm run dev-test -- --only import     # 묶음 하나만 (import,watch,batch,meta,rename,pages,photos,templater,hidden,viewer)
 npm run dev-test -- --docs ~/시험문서  # 실제 문서(hwp·hwpx·pdf·epub …)도 가져오기 시험에 넣기
 ```
 
@@ -23,6 +23,10 @@ npm run dev-test -- --docs ~/시험문서  # 실제 문서(hwp·hwpx·pdf·epub 
 | `import` | 「컴퓨터에서 가져와 변환」 창에 모든 시험 자료를 넣고, 파일마다 기대한 결과(노트 내용·실패 까닭·그림 링크)를 확인 |
 | `watch` | 감시 폴더가 플러그인이 만든 파일을 다시 변환하지 않는지, 한꺼번에·천천히 들어온 파일을 빠짐없이 한 번씩 변환하는지 |
 | `batch` | 볼트 안 일괄 변환의 「남은 파일 취소」, 결과 창, 겹치는 이름, 그림 이름 |
+| `meta` | 「메타데이터 기록」 — 속성에 원본 파일·형식·변환일·엔진(전자책은 책 제목·지은이)을 적는지, 속성으로 시작하는 템플릿과 한 블록으로 합쳐지는지 |
+| `rename` | 같은 이름 노트가 있을 때 「새 이름으로 만들기」(일괄·파일 하나·가져오기 창), 그림 폴더 이름, 확인 창을 그냥 닫았을 때 |
+| `pages` | PDF 일부 쪽만 변환 — 글자 PDF·스캔 PDF, 쪽수를 넘는 범위, Mistral 엔진 거절, 원본 유지, 가져오기 창의 쪽 범위 칸 (시험 PDF는 직접 짠다) |
+| `photos` | 사진 여러 장을 한 노트로 — 이름순 잇기, 글자 없는 사진, 원본 함께 넣기, 볼트 안 그림 합치기(맥은 HEIC 포함) |
 | `templater` | 템플릿 적용 때 보던 탭·탭 수가 그대로인지 (Templater 가 있을 때만, 시험용 템플릿을 만들었다가 휴지통으로) |
 | `hidden` | 창을 최소화한 채 스캔 PDF 글자 인식이 끝나는지 (창이 잠깐 최소화됩니다) |
 | `viewer` | 변환 뒤 옵시디언 PDF 뷰어·전역 pdf.js·단축키 범위가 멀쩡한지 |

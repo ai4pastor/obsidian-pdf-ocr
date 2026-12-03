@@ -1,6 +1,7 @@
 import { App, Notice, TFile, TFolder } from 'obsidian';
 import { MarkerSettings } from './settings';
 import { ConverterSettingDefinition } from './utils/converterSettingsUtils';
+import type { PageRange } from './utils/pageRange';
 
 export interface ConversionResult {
   markdown?: string;
@@ -29,6 +30,21 @@ export interface ConversionSource {
   read(): Promise<ArrayBuffer>;
   /** 볼트 안 원본 파일 — 바깥에서 가져온 파일이면 없다(원본 이동·삭제는 이것이 있을 때만) */
   vaultFile?: TFile;
+  /** PDF 일부 쪽만 변환할 때의 쪽 범위 — 없으면 전체. 범위를 주면 원본 삭제 설정은 적용하지 않는다 */
+  pages?: PageRange;
+  /**
+   * 여러 사진·그림을 한 노트로 합칠 때의 낱장들(차례대로). 있으면 로컬 엔진이 낱장마다 글자를 읽어 한 노트로 만든다.
+   * 이때 name 은 묶음을 부르는 이름, extension 은 첫 장의 확장자, size 는 모두 더한 크기다.
+   */
+  parts?: SourcePart[];
+}
+
+/** 한 노트로 합치는 사진·그림 한 장 */
+export interface SourcePart {
+  name: string;
+  extension: string;
+  size: number;
+  read(): Promise<ArrayBuffer>;
 }
 
 /** 볼트 파일 → 변환 대상 (결과는 원본이 있던 폴더에) */
@@ -112,6 +128,7 @@ import {
   prefixImageNames,
 } from './utils/fileUtils';
 import { checkSettings } from './utils/settingsUtils';
+import { applyTemplaterTemplate } from './utils/templater';
 
 export abstract class BaseConverter implements Converter {
   abstract convert(
@@ -209,14 +226,10 @@ export abstract class BaseConverter implements Converter {
         }
       }
 
-      // Process metadata if requested
-      if (settings.writeMetadata && data.metadata) {
-        await addMetadataToMarkdownFile(app, data.metadata, folderPath, source);
-      }
-
-      // 원본 삭제는 볼트 안 파일일 때만 — 컴퓨터에서 가져온 바깥 파일은 절대 건드리지 않는다
+      // 원본 삭제는 볼트 안 파일일 때만 — 컴퓨터에서 가져온 바깥 파일은 절대 건드리지 않는다.
+      // 일부 쪽만 변환했거나 여러 장을 합친 경우에도 지우지 않는다(변환하지 않은 내용이 원본에 남아 있다)
       const originalFile = source.vaultFile;
-      if (originalFile && settings.deleteOriginal) {
+      if (originalFile && settings.deleteOriginal && !source.pages && !source.parts) {
         await deleteOriginalFile(app, originalFile, options?.quiet);
       }
       return true;
@@ -231,6 +244,42 @@ export abstract class BaseConverter implements Converter {
         source,
         `변환 결과를 저장하지 못했습니다 — ${error.message || '알 수 없는 오류'}`
       );
+    }
+  }
+
+  /**
+   * 노트를 만든 뒤의 마무리 — Templater 템플릿 적용, 그다음 메타데이터(속성) 기록.
+   * 순서가 중요하다: 템플릿이 속성 블록(---)으로 시작하는 경우가 많아, 속성을 먼저 적어 두면
+   * 템플릿의 속성 블록이 그 앞에 끼어들어 둘 다 깨진다. 템플릿을 먼저 적용하고 속성은 거기에 합친다.
+   */
+  protected async finishNote(
+    app: App,
+    settings: MarkerSettings,
+    data: ConversionResult,
+    source: ConversionSource,
+    options?: ConvertOptions
+  ): Promise<void> {
+    // 「이미지만 추출」이면 노트를 만들지 않는다
+    if (settings.extractContent === 'images') return;
+
+    // 템플릿이 노트를 옮기거나 이름을 바꿀 수 있으므로(tp.file.move·rename) 노트를 먼저 잡아 둔다
+    const note = app.vault.getAbstractFileByPath(targetMdPath(source));
+
+    if (settings.templaterTemplate) {
+      await applyTemplaterTemplate(
+        app,
+        settings.templaterTemplate,
+        targetMdPath(source),
+        options?.openAfterConversion ?? true
+      );
+    }
+    if (settings.writeMetadata && data.metadata && note instanceof TFile) {
+      const written = await addMetadataToMarkdownFile(app, data.metadata, note, source);
+      if (!written) {
+        const message = '노트 속성(메타데이터)은 적지 못했습니다 — 노트 맨 위 속성 칸의 형식을 확인해 주세요.';
+        options?.report?.notes.push(message);
+        say(options, `${source.name}: ${message}`, 8000);
+      }
     }
   }
 }

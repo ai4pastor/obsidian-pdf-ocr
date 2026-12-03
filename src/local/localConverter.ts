@@ -5,13 +5,11 @@ import {
   ConvertOptions,
   reportFailure,
   say,
-  targetMdPath,
 } from '../converter';
 import { MarkerSettings } from '../settings';
 import { ConverterSettingDefinition } from '../utils/converterSettingsUtils';
 import { checkForExistingFiles } from '../utils/fileUtils';
 import { checkSettings } from '../utils/settingsUtils';
-import { applyTemplaterTemplate } from '../utils/templater';
 import { yieldToUi } from '../utils/yield';
 import { captureGlobals, restoreGlobals } from './globalsGuard';
 import type { OcrSupport } from './ocr/types';
@@ -107,11 +105,15 @@ export class LocalConverter extends BaseConverter {
 
     const sizeMB = source.size / 1024 / 1024;
     const limitMB = isTextFormat ? MAX_TEXT_FILE_MB : MAX_FILE_MB;
-    if (sizeMB > limitMB) {
+    // 여러 장을 합칠 때는 한 장씩 읽으므로 낱장 크기로 본다
+    const largest = source.parts
+      ? Math.max(0, ...source.parts.map((part) => part.size)) / 1024 / 1024
+      : sizeMB;
+    if (largest > limitMB) {
       return reportFailure(
         options,
         source,
-        `파일이 너무 큽니다(${Math.round(sizeMB)}MB). 이 형식은 ${limitMB}MB까지 변환할 수 있습니다.`
+        `파일이 너무 큽니다(${Math.round(largest)}MB). 이 형식은 ${limitMB}MB까지 변환할 수 있습니다.`
       );
     }
 
@@ -142,17 +144,21 @@ export class LocalConverter extends BaseConverter {
     try {
       setStatus('변환 준비 중…');
       await yieldToUi(); // 안내 문구가 먼저 그려지게
-      const bytes = await source.read();
-
       let result: LocalConversionResult;
-      if (isTextFormat) {
-        result = convertTextFormat(bytes, extension);
+      if (source.parts) {
+        // 여러 사진·그림을 한 노트로 — 낱장은 엔진이 차례로 읽는다
+        const engine = await loadLocalEngine();
+        result = await engine.convertImageSet(source.parts, { settings, onStatus: setStatus });
+      } else if (isTextFormat) {
+        result = convertTextFormat(await source.read(), extension);
       } else {
+        const bytes = await source.read();
         const engine = await loadLocalEngine();
         result = await engine.convertLocally(bytes, {
           extension,
           settings,
           onStatus: setStatus,
+          pages: source.pages?.pages,
         });
       }
 
@@ -169,14 +175,7 @@ export class LocalConverter extends BaseConverter {
         say(options, note, 8000);
       }
 
-      if (settings.templaterTemplate) {
-        await applyTemplaterTemplate(
-          app,
-          settings.templaterTemplate,
-          targetMdPath(source),
-          options?.openAfterConversion ?? true
-        );
-      }
+      await this.finishNote(app, settings, result, source, options);
       return true;
     } catch (error) {
       console.error(`[A4P 문서 변환] ${source.name} 로컬 변환 오류:`, error);

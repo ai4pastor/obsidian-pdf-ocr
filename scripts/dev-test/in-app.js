@@ -416,6 +416,502 @@
       check(G, '창을 닫으면 단축키 범위가 깨끗하다', keymapClean());
     }
 
+    // ── 0.11.0 시험 자료: 글을 그린 그림 · 손으로 짠 여러 쪽 PDF ──
+    const { Buffer } = require('buffer');
+    const toArrayBuffer = (buffer) => buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
+    /** 흰 바탕에 글 여러 줄을 그린 그림(글자 인식 시험용) — lines 가 비면 글 없는 그림 */
+    const drawLines = (lines) => {
+      const sheet = document.createElement('canvas');
+      sheet.width = 1500;
+      sheet.height = 900;
+      const pen = sheet.getContext('2d');
+      pen.fillStyle = '#ffffff';
+      pen.fillRect(0, 0, sheet.width, sheet.height);
+      pen.fillStyle = '#000000';
+      pen.font = 'bold 60px sans-serif';
+      lines.forEach((line, index) => pen.fillText(line, 90, 190 + index * 130));
+      return sheet;
+    };
+    const canvasBytes = async (sheet, type, quality) =>
+      new Uint8Array(await (await new Promise((resolve) => sheet.toBlob(resolve, type, quality))).arrayBuffer());
+    /**
+     * 아주 작은 PDF 를 직접 짠다 — 쪽마다 { lines: [영문 글] } 또는 { jpeg, width, height }(스캔 쪽).
+     * 다른 도구(LibreOffice 등) 없이 여러 쪽 PDF 를 만들려고 쓴다.
+     */
+    const makePdf = (pages) => {
+      const bodies = [];
+      const alloc = () => bodies.push(null);
+      const set = (number, body, stream) => {
+        bodies[number - 1] = { body, stream };
+      };
+      const catalog = alloc();
+      const tree = alloc();
+      const font = alloc();
+      const kids = [];
+      for (const page of pages) {
+        const pageNo = alloc();
+        const contentNo = alloc();
+        kids.push(pageNo);
+        if (page.jpeg) {
+          const imageNo = alloc();
+          const width = 750;
+          const height = Math.round((750 * page.height) / page.width);
+          const content = Buffer.from(`q ${width} 0 0 ${height} 0 0 cm /Im1 Do Q`, 'latin1');
+          set(
+            imageNo,
+            `<< /Type /XObject /Subtype /Image /Width ${page.width} /Height ${page.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${page.jpeg.length} >>`,
+            Buffer.from(page.jpeg)
+          );
+          set(
+            pageNo,
+            `<< /Type /Page /Parent ${tree} 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /XObject << /Im1 ${imageNo} 0 R >> >> /Contents ${contentNo} 0 R >>`
+          );
+          set(contentNo, `<< /Length ${content.length} >>`, content);
+        } else {
+          const content = Buffer.from(
+            page.lines.map((line, index) => `BT /F1 24 Tf 72 ${700 - index * 40} Td (${line}) Tj ET`).join('\n'),
+            'latin1'
+          );
+          set(
+            pageNo,
+            `<< /Type /Page /Parent ${tree} 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 ${font} 0 R >> >> /Contents ${contentNo} 0 R >>`
+          );
+          set(contentNo, `<< /Length ${content.length} >>`, content);
+        }
+      }
+      set(catalog, `<< /Type /Catalog /Pages ${tree} 0 R >>`);
+      set(tree, `<< /Type /Pages /Kids [${kids.map((kid) => `${kid} 0 R`).join(' ')}] /Count ${kids.length} >>`);
+      set(font, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
+
+      const chunks = [];
+      const offsets = [];
+      let length = 0;
+      const push = (data) => {
+        const piece = Buffer.isBuffer(data) ? data : Buffer.from(data, 'latin1');
+        chunks.push(piece);
+        length += piece.length;
+      };
+      push('%PDF-1.4\n');
+      bodies.forEach((entry, index) => {
+        offsets[index + 1] = length;
+        push(`${index + 1} 0 obj\n${entry.body}\n`);
+        if (entry.stream) {
+          push('stream\n');
+          push(entry.stream);
+          push('\nendstream\n');
+        }
+        push('endobj\n');
+      });
+      const xref = length;
+      push(`xref\n0 ${bodies.length + 1}\n0000000000 65535 f \n`);
+      for (let number = 1; number <= bodies.length; number++) {
+        push(`${String(offsets[number]).padStart(10, '0')} 00000 n \n`);
+      }
+      push(`trailer\n<< /Size ${bodies.length + 1} /Root ${catalog} 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+      return Buffer.concat(chunks);
+    };
+    /** 노트의 속성 블록(맨 위 --- 사이)과 본문을 가른다 */
+    const splitNote = async (notePath) => {
+      const text = (await readNote(notePath)) || '';
+      const match = text.match(/^---\n([\s\S]*?)\n---\n?/);
+      return { text, yaml: match ? match[1] : '', body: match ? text.slice(match[0].length) : text };
+    };
+    const hasNotice = (needle) =>
+      Array.from(document.querySelectorAll('.notice')).some((notice) => notice.textContent.includes(needle));
+    /** 떠 있는 확인 창에서 글자가 꼭 같은 단추를 누른다 */
+    const clickDialogButton = (label) => {
+      const button = Array.from(document.querySelectorAll('.modal button')).find((b) => b.textContent.trim() === label);
+      if (button) button.click();
+      return !!button;
+    };
+    const closeTestTabs = () =>
+      app.workspace.getLeavesOfType('markdown').forEach((leaf) => {
+        if ((leaf.view?.file?.path || '').startsWith(ROOT + '/')) leaf.detach();
+      });
+    const importFinished = (modal, timeoutMs) =>
+      waitFor(
+        () => (modal.querySelector('.a4p-import-summary')?.textContent || '').startsWith('가져오기 완료'),
+        timeoutMs,
+        400
+      );
+    const shown = (element) => !!element && element.style.display !== 'none';
+    const today = (() => {
+      const now = new Date();
+      const two = (value) => String(value).padStart(2, '0');
+      return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+    })();
+
+    // ══ 메타데이터 기록 ══
+    if (wants('meta')) {
+      const G = '메타데이터 기록';
+      const DEST = `${ROOT}/속성`;
+      Object.assign(p.settings, TEST_SETTINGS, { writeMetadata: true });
+      await p.runBatch([
+        sourceOf(path.join(samples, '주보 광고(EUC-KR).txt'), '주보.txt', DEST),
+        sourceOf(path.join(samples, '시험용 전자책.epub'), '전자책.epub', DEST),
+      ]);
+      await nsleep(500);
+      const plain = await splitNote(`${DEST}/주보.md`);
+      check(
+        G,
+        '속성에 원본 파일·형식·변환일·변환 엔진을 적는다',
+        plain.yaml.includes('원본 파일: 주보.txt') &&
+          /원본 형식: ['"]?txt/.test(plain.yaml) &&
+          plain.yaml.includes(today) &&
+          plain.yaml.includes('변환 엔진:'),
+        plain.yaml
+      );
+      check(G, '본문은 그대로이고 속성 블록은 하나뿐이다', plain.body.includes('수요 기도회는 저녁 7시입니다') && !plain.body.includes('원본 파일:'), plain.body.slice(0, 80));
+      check(G, '쪽이 없는 형식에는 쪽수를 적지 않는다', !plain.yaml.includes('쪽수'));
+      const book = await splitNote(`${DEST}/전자책.md`);
+      check(G, '전자책은 책 제목·지은이도 적는다', book.yaml.includes('책 제목: 시험용 전자책') && book.yaml.includes('지은이: A4P'), book.yaml);
+
+      // 다시 변환(덮어쓰기)해도 속성 블록이 겹쳐 쌓이지 않는다
+      await p.runBatch([sourceOf(path.join(samples, '주보 광고(EUC-KR).txt'), '주보.txt', DEST)]);
+      await nsleep(400);
+      const again = await splitNote(`${DEST}/주보.md`);
+      check(G, '다시 변환해도 속성이 한 번만 적힌다', (again.text.match(/원본 파일:/g) || []).length === 1 && again.body.includes('수요 기도회'), again.yaml);
+
+      // 설정을 끄면 속성을 만들지 않는다
+      p.settings.writeMetadata = false;
+      await p.runBatch([sourceOf(path.join(samples, '헌금 집계.tsv'), '헌금.tsv', DEST)]);
+      await nsleep(300);
+      const off = await splitNote(`${DEST}/헌금.md`);
+      check(G, '설정을 끄면 속성을 적지 않는다', off.yaml === '' && off.body.includes('| 1월 | 1,200 | 신년 |'));
+
+      // 속성 블록으로 시작하는 템플릿과 함께 — 템플릿의 속성과 한 블록으로 합쳐져야 한다
+      const templater = app.plugins.plugins['templater-obsidian'];
+      const folder = templater?.settings?.templates_folder?.trim();
+      if (!templater || !folder) {
+        log('Templater 가 없어 「템플릿 + 메타데이터」 확인은 건너뜀');
+      } else {
+        const TPL = `${folder}/A4P 자동 시험 속성 템플릿.md`;
+        const existing = app.vault.getAbstractFileByPath(TPL);
+        if (existing) await app.vault.trash(existing, true);
+        await app.vault.create(TPL, '---\n분류: 시험\n---\n\n템플릿 본문: <% tp.file.title %>\n\n');
+        await nsleep(600);
+        Object.assign(p.settings, TEST_SETTINGS, { writeMetadata: true, templaterTemplate: TPL });
+        try {
+          await p.runBatch([sourceOf(path.join(samples, '회의록(UTF-16).txt'), '회의록.txt', DEST)]);
+          await nsleep(800);
+          const both = await splitNote(`${DEST}/회의록.md`);
+          check(
+            G,
+            '템플릿의 속성과 한 블록으로 합쳐진다',
+            both.yaml.includes('분류: 시험') && both.yaml.includes('원본 파일: 회의록.txt') && !both.body.includes('분류: 시험'),
+            both.text.slice(0, 200)
+          );
+          check(G, '템플릿 본문과 변환한 글이 모두 남는다', both.body.includes('템플릿 본문: 회의록') && both.body.includes('운영위원회 회의록'), both.body.slice(0, 120));
+        } finally {
+          p.settings.templaterTemplate = '';
+          const template = app.vault.getAbstractFileByPath(TPL);
+          if (template) await app.vault.trash(template, true);
+          closeTestTabs();
+        }
+      }
+      p.settings.writeMetadata = false;
+    }
+
+    // ══ 같은 이름 노트 — 새 이름으로 만들기 ══
+    if (wants('rename')) {
+      const G = '새 이름으로 만들기';
+      const DIR = `${ROOT}/새 이름`;
+      await app.vault.createFolder(DIR);
+      Object.assign(p.settings, TEST_SETTINGS);
+      const ga = await app.vault.create(`${DIR}/가.txt`, '가 파일의 새 내용\n');
+      const na = await app.vault.create(`${DIR}/나.txt`, '나 파일의 새 내용\n');
+      await app.vault.create(`${DIR}/가.md`, '예전 가 노트\n');
+      await app.vault.create(`${DIR}/나.md`, '예전 나 노트\n');
+      await app.vault.create(`${DIR}/가 2.md`, '이미 있던 가 2\n');
+      const noteHas = async (name, needle) => ((await readNote(`${DIR}/${name}.md`)) || '').includes(needle);
+      try {
+        // (1) 여러 파일 — 확인 창에서 「새 이름으로 만들기」
+        const batch = p.convertFiles([ga, na]);
+        const pressed = await waitFor(() => clickDialogButton('새 이름으로 만들기'), 6000, 100);
+        await batch;
+        await nsleep(300);
+        check(G, '일괄 확인 창에 「새 이름으로 만들기」가 있다', pressed);
+        check(
+          G,
+          '번호를 붙인 새 노트를 만든다(이미 쓰인 번호는 건너뜀)',
+          (await noteHas('가 3', '가 파일의 새 내용')) && (await noteHas('나 2', '나 파일의 새 내용')),
+          [`가 3:${exists(`${DIR}/가 3.md`)}`, `나 2:${exists(`${DIR}/나 2.md`)}`].join(' ')
+        );
+        check(
+          G,
+          '있던 노트는 그대로 둔다',
+          (await noteHas('가', '예전 가 노트')) && (await noteHas('나', '예전 나 노트')) && (await noteHas('가 2', '이미 있던 가 2'))
+        );
+        await closeModals();
+
+        // (2) 파일 하나 — 덮어쓰기 / 새 이름으로 만들기 / 취소
+        const single = p.convertFiles([ga]);
+        await waitFor(() => !!document.querySelector('.a4p-existing-modal'), 6000, 100);
+        const dialog = document.querySelector('.a4p-existing-modal');
+        const labels = dialog ? Array.from(dialog.querySelectorAll('button')).map((b) => b.textContent.trim()) : [];
+        check(G, '파일 하나일 때 세 가지를 묻는다', ['덮어쓰기', '새 이름으로 만들기', '취소'].every((label) => labels.includes(label)), labels.join(' / '));
+        check(G, '만들 새 이름을 미리 알려 준다', !!dialog && dialog.textContent.includes('「가 4」'), dialog?.textContent);
+        clickDialogButton('새 이름으로 만들기');
+        await single;
+        await nsleep(300);
+        check(G, '파일 하나도 새 이름으로 만든다', (await noteHas('가 4', '가 파일의 새 내용')) && (await noteHas('가', '예전 가 노트')));
+
+        // (3) 확인 창을 Escape 로 닫으면 변환하지 않고 끝난다(멈춰 서지 않는다)
+        const escaped = p.convertFiles([na]);
+        await waitFor(() => !!document.querySelector('.a4p-existing-modal'), 6000, 100);
+        pressEscape();
+        const settled = await Promise.race([escaped.then(() => true), nsleep(8000).then(() => false)]);
+        check(G, '확인 창을 그냥 닫으면 변환하지 않는다', settled && !exists(`${DIR}/나 3.md`) && (await noteHas('나', '예전 나 노트')));
+
+        // (4) 덮어쓰기
+        const overwriting = p.convertFiles([na]);
+        await waitFor(() => clickDialogButton('덮어쓰기'), 6000, 100);
+        await overwriting;
+        await nsleep(300);
+        check(G, '덮어쓰기를 고르면 있던 노트를 바꾼다', await noteHas('나', '나 파일의 새 내용'));
+
+        // (5) 그림 폴더 이름도 새 이름을 따라간다
+        const page = await app.vault.createBinary(`${DIR}/수련회 안내.html`, bytesOf(path.join(samples, '수련회 안내.html')));
+        await app.vault.create(`${DIR}/수련회 안내.md`, '예전 안내 노트\n');
+        const withImage = p.convertFiles([page]);
+        await waitFor(() => clickDialogButton('새 이름으로 만들기'), 6000, 100);
+        await withImage;
+        await nsleep(400);
+        const links = await brokenImageLinks(`${DIR}/수련회 안내 2.md`);
+        check(
+          G,
+          '그림 폴더도 새 이름으로 만들어 링크가 이어진다',
+          exists(`${DIR}/수련회 안내 2/img-1.png`) && links.total > 0 && links.broken.length === 0 && (await noteHas('수련회 안내', '예전 안내 노트')),
+          `그림 링크 ${links.total}개, 깨진 것 ${links.broken.length}개`
+        );
+        closeTestTabs();
+        await closeModals();
+
+        // (6) 가져오기 창에서도
+        p.openImportModal(DIR);
+        await nsleep(400);
+        const modal = document.querySelector('.a4p-import-modal');
+        const transfer = new DataTransfer();
+        transfer.items.add(new File(['가져온 가의 내용\n'], '가.txt'));
+        const input = modal.querySelector('input[type=file]:not([webkitdirectory])');
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('change'));
+        await nsleep(400);
+        clickButton(modal, '변환 시작');
+        await waitFor(() => clickDialogButton('새 이름으로 만들기'), 6000, 100);
+        await importFinished(modal, 60000);
+        check(G, '가져오기 창에서도 새 이름으로 만든다', (await noteHas('가 5', '가져온 가의 내용')) && (await noteHas('가', '예전 가 노트')));
+        clickButton(modal.closest('.modal'), '닫기') || pressEscape();
+        await nsleep(300);
+      } finally {
+        await closeModals();
+        closeTestTabs();
+      }
+      check(G, '창을 닫으면 단축키 범위가 깨끗하다', keymapClean());
+    }
+
+    // ══ PDF 일부 쪽만 ══
+    if (wants('pages')) {
+      const G = 'PDF 쪽 범위';
+      const DIR = `${ROOT}/쪽 범위`;
+      await app.vault.createFolder(DIR);
+      // 원본 삭제를 켜 둔다 — 일부 쪽만 변환할 때는 원본을 지우면 안 된다
+      Object.assign(p.settings, TEST_SETTINGS, { deleteOriginal: true, writeMetadata: true });
+      const textPdf = makePdf([
+        { lines: ['PAGE ONE ALPHA', 'The first page has several lines of plain text.', 'Grace and peace to you.'] },
+        { lines: ['PAGE TWO BRAVO', 'The second page has several lines of plain text.', 'Faith comes by hearing.'] },
+        { lines: ['PAGE THREE CHARLIE', 'The third page has several lines of plain text.', 'Hope does not disappoint.'] },
+      ]);
+      const noteText = async (name) => (await readNote(`${DIR}/${name}.md`)) || '';
+      try {
+        const file = await app.vault.createBinary(`${DIR}/여러 쪽.pdf`, toArrayBuffer(textPdf));
+        const done = await p.convertPdfPages(file, '2-3');
+        await nsleep(400);
+        const part = await splitNote(`${DIR}/여러 쪽 (2-3쪽).md`);
+        check(G, '고른 쪽만 변환해 「이름 (2-3쪽)」 노트로 만든다', done && part.body.includes('BRAVO') && part.body.includes('CHARLIE') && !part.body.includes('ALPHA'), part.body.slice(0, 120));
+        check(G, '속성에 쪽 범위와 쪽수를 적는다', /쪽 범위: ['"]?2-3/.test(part.yaml) && /쪽수: 2(\n|$)/.test(part.yaml), part.yaml);
+        check(G, '원본 삭제를 켜 두어도 원본 PDF는 그대로 둔다', exists(`${DIR}/여러 쪽.pdf`));
+
+        const beyond = await p.convertPdfPages(file, '9');
+        check(G, '쪽수를 넘는 범위는 까닭을 알리고 노트를 만들지 않는다', !beyond && hasNotice('모두 3쪽입니다') && !exists(`${DIR}/여러 쪽 (9쪽).md`));
+        const partly = await p.convertPdfPages(file, '3 ~ 9');
+        await nsleep(300);
+        const tail = await noteText('여러 쪽 (3-9쪽)');
+        check(G, '일부만 넘으면 있는 쪽만 변환하고 알린다', partly && tail.includes('CHARLIE') && !tail.includes('BRAVO') && hasNotice('3쪽만 변환했습니다'), tail.slice(-80));
+        const reversed = await p.convertPdfPages(file, '3-1');
+        check(G, '잘못 적은 범위는 변환하지 않고 까닭을 알린다', !reversed && hasNotice('앞 숫자가 더 큽니다'));
+
+        // Mistral 엔진에서는 올리기 전에 거절한다(키를 비워 두어 어떤 경우에도 호출이 나가지 않는다)
+        const savedKey = p.settings.mistralaiApiKey;
+        p.settings.conversionEngine = 'mistral';
+        p.settings.mistralaiApiKey = '';
+        const viaMistral = await p.convertPdfPages(file, '1');
+        p.settings.conversionEngine = 'local';
+        p.settings.mistralaiApiKey = savedKey;
+        check(G, 'Mistral 엔진에서는 쪽 범위를 올리기 전에 거절한다', !viaMistral && hasNotice('로컬 엔진에서만') && !exists(`${DIR}/여러 쪽 (1쪽).md`));
+        closeTestTabs();
+
+        // 스캔 PDF — 고른 쪽만 글자 인식
+        const scanPages = [];
+        for (const lines of [
+          ['첫째 쪽 은혜의 말씀', '은혜가 넘치는 아침입니다'],
+          ['둘째 쪽 믿음의 걸음', '믿음으로 걸어가는 하루입니다'],
+          ['셋째 쪽 소망의 노래', '소망을 노래하는 저녁입니다'],
+        ]) {
+          const sheet = drawLines(lines);
+          scanPages.push({ jpeg: await canvasBytes(sheet, 'image/jpeg', 0.92), width: sheet.width, height: sheet.height });
+        }
+        const scan = await app.vault.createBinary(`${DIR}/스캔 여러 쪽.pdf`, toArrayBuffer(makePdf(scanPages)));
+        const scanned = await p.convertPdfPages(scan, '2');
+        await nsleep(400);
+        const scanText = await noteText('스캔 여러 쪽 (2쪽)');
+        const scanLinks = await brokenImageLinks(`${DIR}/스캔 여러 쪽 (2쪽).md`);
+        check(G, '스캔 PDF도 고른 쪽만 글자 인식한다', scanned && scanText.includes('믿음') && !scanText.includes('은혜') && !scanText.includes('소망'), scanText.slice(0, 160));
+        check(G, '고른 스캔 쪽의 그림만 넣는다', scanLinks.total === 1 && scanLinks.broken.length === 0 && scanText.includes('page_002.jpg'), `그림 링크 ${scanLinks.total}개`);
+        closeTestTabs();
+
+        // 가져오기 창 — PDF 가 있을 때만 쪽 범위 칸이 보인다
+        p.openImportModal(DIR);
+        await nsleep(400);
+        const modal = document.querySelector('.a4p-import-modal');
+        const input = modal.querySelector('input[type=file]:not([webkitdirectory])');
+        const pagesRow = modal.querySelector('.a4p-import-pages-row');
+        const pagesInput = modal.querySelector('.a4p-import-pages');
+        const addFiles = async (files) => {
+          const transfer = new DataTransfer();
+          files.forEach((entry) => transfer.items.add(entry));
+          input.files = transfer.files;
+          input.dispatchEvent(new Event('change'));
+          await nsleep(400);
+        };
+        await addFiles([new File(['쪽 범위와 상관없는 글\n'], '곁들인 글.txt')]);
+        const hiddenFirst = !shown(pagesRow);
+        await addFiles([new File([textPdf], '가져온 여러 쪽.pdf')]);
+        check(G, '가져오기 창: PDF가 목록에 있을 때만 쪽 범위 칸이 보인다', hiddenFirst && shown(pagesRow));
+        pagesInput.value = '둘째 쪽';
+        clickButton(modal, '변환 시작');
+        await nsleep(600);
+        check(G, '가져오기 창: 잘못 적은 범위로는 시작하지 않는다', modal.querySelectorAll('.a4p-import-item[data-state="waiting"]').length === 2 && hasNotice('PDF 쪽 범위'));
+        // 쪽수를 넘는 범위로 실패하면 → 범위를 고쳐 「다시 시도」할 수 있어야 한다
+        pagesInput.value = '9';
+        clickButton(modal, '변환 시작');
+        await importFinished(modal, 90000);
+        const failedRow = modal.querySelector('.a4p-import-item[data-state="failed"]');
+        check(
+          G,
+          '가져오기 창: 범위가 쪽수를 넘어 실패해도 쪽 범위 칸은 열려 있다',
+          !!failedRow && failedRow.textContent.includes('모두 3쪽입니다') && !pagesInput.disabled && shown(pagesRow),
+          failedRow?.textContent
+        );
+        pagesInput.value = '1';
+        clickButton(modal, '다시 시도');
+        await waitFor(
+          () =>
+            modal.querySelectorAll('.a4p-import-item[data-state="waiting"], .a4p-import-item[data-state="running"], .a4p-import-item[data-state="failed"]').length === 0 &&
+            (modal.querySelector('.a4p-import-summary')?.textContent || '').startsWith('가져오기 완료'),
+          90000,
+          400
+        );
+        const imported = await noteText('가져온 여러 쪽 (1쪽)');
+        check(G, '가져오기 창: 범위를 고쳐 다시 시도하면 PDF는 그 쪽만, 다른 파일은 그대로 변환된다', imported.includes('ALPHA') && !imported.includes('BRAVO') && (await noteText('곁들인 글')).includes('쪽 범위와 상관없는 글'), imported.slice(0, 80));
+        clickButton(modal.closest('.modal'), '닫기') || pressEscape();
+        await nsleep(300);
+      } finally {
+        p.settings.conversionEngine = 'local';
+        await closeModals();
+        closeTestTabs();
+      }
+    }
+
+    // ══ 사진 여러 장을 한 노트로 ══
+    if (wants('photos')) {
+      const G = '사진 합치기';
+      const DIR = `${ROOT}/사진 합치기`;
+      await app.vault.createFolder(DIR);
+      // 원본 삭제를 켜 둔다 — 합칠 때는 원본 그림을 지우면 안 된다
+      Object.assign(p.settings, TEST_SETTINGS, { deleteOriginal: true });
+      // 이름순(숫자는 숫자로): 1 → 2 → 3 → 10. 3번은 글이 없는 그림
+      const photos = [
+        { name: '합칠 사진 10.jpg', type: 'image/jpeg', lines: ['열째 사진입니다', '축복을 선언합니다'] },
+        { name: '합칠 사진 2.png', type: 'image/png', lines: ['둘째 사진입니다', '회개의 기도를 드립니다'] },
+        { name: '합칠 사진 3.png', type: 'image/png', lines: [] },
+        { name: '합칠 사진 1.jpg', type: 'image/jpeg', lines: ['첫째 사진입니다', '감사의 찬송을 부릅니다'] },
+      ];
+      for (const photo of photos) {
+        photo.bytes = await canvasBytes(drawLines(photo.lines), photo.type, 0.92);
+      }
+      try {
+        p.openImportModal(DIR);
+        await nsleep(400);
+        const modal = document.querySelector('.a4p-import-modal');
+        const input = modal.querySelector('input[type=file]:not([webkitdirectory])');
+        const mergeBox = modal.querySelector('.a4p-import-merge');
+        const mergeName = modal.querySelector('.a4p-import-merge-name');
+        const addFiles = async (files) => {
+          const transfer = new DataTransfer();
+          files.forEach((entry) => transfer.items.add(entry));
+          input.files = transfer.files;
+          input.dispatchEvent(new Event('change'));
+          await nsleep(500);
+        };
+        await addFiles([new File([photos[0].bytes], photos[0].name), new File(['사진과 함께 넣은 글\n'], '함께 넣은 글.txt')]);
+        const hiddenWithOne = !shown(mergeBox.closest('.a4p-import-row'));
+        await addFiles(photos.slice(1).map((photo) => new File([photo.bytes], photo.name)));
+        check(G, '그림이 2장 이상일 때만 합치기 칸이 보인다', hiddenWithOne && shown(mergeBox.closest('.a4p-import-row')) && mergeBox.closest('label').textContent.includes('4장'), mergeBox.closest('label').textContent);
+        mergeBox.checked = true;
+        mergeBox.dispatchEvent(new Event('change'));
+        await nsleep(200);
+        check(G, '합친 노트 이름은 이름순 첫 그림 이름으로 미리 채운다', shown(mergeName.closest('.a4p-import-row')) && mergeName.value === '합칠 사진 1', mergeName.value);
+        mergeName.value = '주일 사진 묶음';
+        mergeName.dispatchEvent(new Event('input'));
+        modal.querySelector('input[type=checkbox]').checked = true; // 원본도 함께 넣기
+        clickButton(modal, '변환 시작');
+        const finished = await importFinished(modal, 5 * 60 * 1000);
+        const summary = modal.querySelector('.a4p-import-summary')?.textContent || '';
+        check(G, '끝까지 변환된다', finished && summary.includes('성공 5개'), summary);
+        const merged = (await readNote(`${DIR}/주일 사진 묶음.md`)) || '';
+        const order = ['감사', '회개', '축복'].map((word) => merged.indexOf(word));
+        check(G, '사진의 글을 이름순(1·2·10)으로 한 노트에 잇는다', order.every((at) => at >= 0) && order[0] < order[1] && order[1] < order[2], `위치 ${order.join(', ')}`);
+        const links = await brokenImageLinks(`${DIR}/주일 사진 묶음.md`);
+        check(G, '사진마다 원본 그림을 넣는다(글자 없는 사진은 그림만)', links.total === 4 && links.broken.length === 0 && exists(`${DIR}/주일 사진 묶음/photo_003.jpg`), `그림 링크 ${links.total}개, 깨진 것 ${links.broken.length}개`);
+        const rows = Array.from(modal.querySelectorAll('.a4p-import-item')).map((row) => ({
+          name: row.querySelector('.a4p-import-item-name').firstChild.textContent,
+          state: row.getAttribute('data-state'),
+          status: row.querySelector('.a4p-import-item-status').textContent,
+        }));
+        const photoRows = rows.filter((row) => row.name.startsWith('합칠 사진'));
+        check(G, '합친 사진은 줄마다 어느 노트로 갔는지 보여 준다', photoRows.length === 4 && photoRows.every((row) => row.state === 'ok' && row.status.includes('「주일 사진 묶음」 노트로 합침')), photoRows.map((row) => row.status).join(' | '));
+        check(G, '글자를 찾지 못한 사진을 알린다', rows.some((row) => row.status.includes('글자를 찾지 못한 1장') && row.status.includes('합칠 사진 3.png')));
+        check(G, '다른 파일은 따로 변환한다', ((await readNote(`${DIR}/함께 넣은 글.md`)) || '').includes('사진과 함께 넣은 글') && !exists(`${DIR}/합칠 사진 1.md`));
+        check(G, '원본도 넣기를 켜면 사진 원본을 모두 넣는다', photos.every((photo) => exists(`${DIR}/${photo.name}`)));
+        clickButton(modal.closest('.modal'), '닫기') || pressEscape();
+        await nsleep(300);
+        await closeModals();
+        closeTestTabs();
+
+        // 볼트 안 그림 여러 장 — 이름순으로 합쳐 「첫 그림 이름 모음」
+        const picked = photos.map((photo) => app.vault.getAbstractFileByPath(`${DIR}/${photo.name}`)).filter(Boolean);
+        if (process.platform === 'darwin' && fs.existsSync(path.join(samples, '아이폰 사진.heic'))) {
+          picked.push(await app.vault.createBinary(`${DIR}/합칠 사진 4 아이폰.heic`, bytesOf(path.join(samples, '아이폰 사진.heic'))));
+        }
+        const done = await p.convertImageSet(picked);
+        await nsleep(400);
+        const inVault = (await readNote(`${DIR}/합칠 사진 1 모음.md`)) || '';
+        const vaultLinks = await brokenImageLinks(`${DIR}/합칠 사진 1 모음.md`);
+        check(G, '볼트 안 그림도 「첫 그림 이름 모음」으로 합친다', done && inVault.includes('감사') && inVault.includes('축복') && vaultLinks.total === picked.length && vaultLinks.broken.length === 0, `그림 링크 ${vaultLinks.total}/${picked.length}`);
+        if (picked.length === 5) {
+          check(G, '아이폰 사진(HEIC)도 함께 합친다', inVault.includes('예배') && inVault.indexOf('예배') > inVault.indexOf('회개') && inVault.indexOf('예배') < inVault.indexOf('축복'), `예배 위치 ${inVault.indexOf('예배')}`);
+        }
+        check(G, '원본 삭제를 켜 두어도 원본 그림은 그대로 둔다', picked.every((file) => exists(file.path)));
+        const one = await p.convertImageSet(picked.slice(0, 1));
+        check(G, '한 장만 고르면 합치지 않고 알린다', !one && hasNotice('2장 이상'));
+      } finally {
+        await closeModals();
+        closeTestTabs();
+      }
+      check(G, '창을 닫으면 단축키 범위가 깨끗하다', keymapClean());
+    }
+
     // ══ Templater ══
     if (wants('templater')) {
       const G = 'Templater';

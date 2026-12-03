@@ -1,6 +1,6 @@
 import { App, Notice, TFile, TFolder, base64ToArrayBuffer, normalizePath } from 'obsidian';
 import { MarkerSettings } from '../settings';
-import { MarkerOkayCancelDialog } from '../modals';
+import { ExistingNoteChoice, ExistingNoteDialog } from '../modals';
 import { ConversionSource, targetMdPath } from '../converter';
 import { convertBibleReferences, unwrapLinksFromUnderline } from './bibleLinks';
 import { markSelfWrite } from './selfWrites';
@@ -33,36 +33,68 @@ export async function createConversionFolder(
   return folderPath;
 }
 
-/** 같은 이름의 노트가 이미 있으면 덮어쓸지 묻는다 — 없거나 덮어쓰기로 했으면 true */
+/** 이름 비교용 — 맥의 풀린 한글(NFD)·대소문자 차이를 같은 것으로 본다 */
+const nameKey = (path: string) => path.normalize('NFC').toLowerCase();
+
+/**
+ * 「이름 2」, 「이름 3」… 가운데 아직 안 쓰인 첫 이름. 같은 이름의 노트뿐 아니라
+ * 같은 이름의 폴더(그림 폴더가 그 이름을 쓴다)가 있어도 건너뛴다.
+ * taken 을 주면 그 안의 이름(folderPath + basename 의 nameKey)도 쓰인 것으로 본다.
+ */
+export function nextFreeBasename(
+  app: App,
+  folderPath: string,
+  basename: string,
+  taken?: Set<string>
+): string {
+  for (let n = 2; ; n++) {
+    const candidate = `${basename} ${n}`;
+    if (taken?.has(nameKey(folderPath + candidate))) continue;
+    if (app.vault.getAbstractFileByPath(folderPath + candidate + '.md')) continue;
+    if (app.vault.getAbstractFileByPath(folderPath + candidate)) continue;
+    return candidate;
+  }
+}
+
+/** 이 변환 대상의 결과 노트가 이미 있는가 */
+export function noteExists(app: App, source: ConversionSource): boolean {
+  return app.vault.getAbstractFileByPath(targetMdPath(source)) instanceof TFile;
+}
+
+/**
+ * 한 묶음에서 같은 이름의 노트가 이미 있는 것들에 새 이름을 붙인다(「새 이름으로 만들기」).
+ * source.basename 을 바꾸므로 그림 폴더 이름도 따라간다. 묶음 안의 다른 이름과도 겹치지 않게 한다.
+ */
+export function renameCollidingSources(app: App, sources: ConversionSource[]): void {
+  const taken = new Set(sources.map((source) => nameKey(source.folderPath + source.basename)));
+  for (const source of sources) {
+    if (!noteExists(app, source)) continue;
+    source.basename = nextFreeBasename(app, source.folderPath, source.basename, taken);
+    taken.add(nameKey(source.folderPath + source.basename));
+  }
+}
+
+/**
+ * 같은 이름의 노트가 이미 있으면 「덮어쓰기 / 새 이름으로 만들기 / 취소」를 묻는다.
+ * 없거나 덮어쓰기·새 이름을 골랐으면 true(새 이름이면 source.basename 을 바꿔 둔다), 취소면 false.
+ */
 export async function checkForExistingFiles(
   app: App,
   source: ConversionSource
 ): Promise<boolean> {
+  if (!noteExists(app, source)) return true;
   const mdPath = targetMdPath(source);
-  const existing = app.vault.getAbstractFileByPath(mdPath);
-  if (!(existing instanceof TFile)) return true;
-  return new Promise((resolve) => {
-    let answered = false;
-    const dialog = new MarkerOkayCancelDialog(
-      app,
-      '동일한 이름의 마크다운 파일 존재',
-      `${mdPath} 파일이 이미 존재합니다. 덮어쓰시겠습니까?`,
-      (result) => {
-        answered = true;
-        resolve(result);
-      }
-    );
-    // 버튼 없이 닫아도(X·ESC) 기다리던 변환이 멈춰 서지 않게 — "덮어쓰지 않음"으로 처리
-    const originalOnClose = dialog.onClose.bind(dialog);
-    dialog.onClose = () => {
-      originalOnClose();
-      if (!answered) {
-        answered = true;
-        resolve(false);
-      }
-    };
-    dialog.open();
-  });
+  const newName = nextFreeBasename(app, source.folderPath, source.basename);
+  const choice = await new Promise<ExistingNoteChoice>((resolve) =>
+    // 버튼 없이 닫아도(X·ESC) 창이 'cancel' 을 돌려준다 — 기다리던 변환이 멈춰 서지 않는다
+    new ExistingNoteDialog(app, mdPath, newName, resolve).open()
+  );
+  if (choice === 'cancel') return false;
+  if (choice === 'rename') {
+    // 묻는 사이에 그 이름이 쓰였을 수 있으므로 한 번 더 고른다
+    source.basename = nextFreeBasename(app, source.folderPath, source.basename);
+  }
+  return true;
 }
 
 /** 마크다운 링크 주소에 쓸 수 있게 — 공백·괄호는 링크를 끊으므로 퍼센트 인코딩(한글은 그대로 둬 읽기 쉽게) */
@@ -201,48 +233,73 @@ export async function createMarkdownFile(
   }
 }
 
-export async function addMetadataToMarkdownFile(
-  app: App,
-  metadata: { [key: string]: any },
-  folderPath: string,
-  source: ConversionSource
-) {
-  const fileName = source.basename + '.md';
-  const filePath = folderPath + fileName;
-  const file = app.vault.getAbstractFileByPath(filePath);
-  if (file instanceof TFile) {
-    // use the processFrontMatter function to add the metadata to the markdown file
-    const frontmatter = generateFrontmatter(metadata);
-    await app.fileManager
-      .processFrontMatter(file, (fm: any) => {
-        return frontmatter + fm;
-      })
-      .catch((error: any) => {
-        console.error('Error adding metadata to markdown file:', error);
-      });
+/** 메타데이터 기록이 쓰는 속성 이름 — 템플릿의 키와 겹치지 않게 한글로 */
+export const METADATA_KEYS = {
+  file: '원본 파일',
+  format: '원본 형식',
+  pages: '쪽수',
+  pageRange: '쪽 범위',
+  date: '변환일',
+  engine: '변환 엔진',
+  title: '책 제목',
+  author: '지은이',
+} as const;
+
+/** 오늘 날짜(이 컴퓨터 시간) — YYYY-MM-DD */
+function localDate(): string {
+  const now = new Date();
+  const two = (value: number) => String(value).padStart(2, '0');
+  return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+}
+
+/** 이 노트가 열려 있고 아직 저장 전인 편집 내용이 있으면 먼저 파일에 적는다(속성을 쓸 때 그 내용을 잃지 않게) */
+async function flushOpenEditors(app: App, file: TFile): Promise<void> {
+  for (const leaf of app.workspace.getLeavesOfType('markdown')) {
+    const view = leaf.view as any;
+    if (view?.file?.path !== file.path || typeof view.save !== 'function') continue;
+    try {
+      await view.save();
+    } catch (error) {
+      console.error('[A4P 문서 변환] 속성 기록 전 저장 오류:', error);
+    }
   }
 }
 
-function generateFrontmatter(metadata: { [key: string]: any }): string {
-  let frontmatter = '---\n';
-  const frontmatterKeys = ['languages', 'filetype', 'ocr_stats', 'block_stats'];
-  for (const [key, value] of Object.entries(metadata)) {
-    if (frontmatterKeys.includes(key)) {
-      if (key === 'ocr_stats' || key === 'block_stats') {
-        for (const [k, v] of Object.entries(value)) {
-          frontmatter += `${k}: ${
-            k === 'equations'
-              ? JSON.stringify(v).slice(1, -1).replace(/"/g, '')
-              : v
-          }\n`;
-        }
-      } else {
-        frontmatter += `${key}: ${value}\n`;
-      }
-    }
+/**
+ * 변환한 노트의 속성(프런트매터)에 원본 정보를 적는다. 이 플러그인의 키(METADATA_KEYS)만 고쳐 쓰고
+ * 템플릿이 넣은 다른 속성은 그대로 둔다(같은 이름의 키도 값이 있을 때만 고쳐 쓰고, 지우지는 않는다). 적었으면 true.
+ * file 은 템플릿 적용 전에 잡아 둔 노트 — 템플릿이 노트를 옮겼어도 따라간다.
+ */
+export async function addMetadataToMarkdownFile(
+  app: App,
+  metadata: { [key: string]: any },
+  file: TFile,
+  source: ConversionSource
+): Promise<boolean> {
+  // 템플릿이 노트를 지웠으면 적을 곳이 없다 — 실패로 치지 않는다
+  if (!(app.vault.getAbstractFileByPath(file.path) instanceof TFile)) return true;
+  const text = (value: unknown) => String(value ?? '').trim();
+  try {
+    await flushOpenEditors(app, file);
+    await app.fileManager.processFrontMatter(file, (fm: Record<string, unknown>) => {
+      const parts = source.parts;
+      fm[METADATA_KEYS.file] =
+        parts && parts.length > 1 ? `${parts[0].name} 외 ${parts.length - 1}장` : source.name;
+      fm[METADATA_KEYS.format] = text(metadata.filetype) || source.extension;
+      const pageCount = Number(metadata.page_count);
+      if (Number.isFinite(pageCount) && pageCount > 0) fm[METADATA_KEYS.pages] = pageCount;
+      // 일부 쪽만 변환했을 때만
+      if (text(metadata.page_range)) fm[METADATA_KEYS.pageRange] = text(metadata.page_range);
+      fm[METADATA_KEYS.date] = localDate();
+      if (text(metadata.processor)) fm[METADATA_KEYS.engine] = text(metadata.processor);
+      if (text(metadata.title)) fm[METADATA_KEYS.title] = text(metadata.title);
+      if (text(metadata.author)) fm[METADATA_KEYS.author] = text(metadata.author);
+    });
+    return true;
+  } catch (error) {
+    console.error('[A4P 문서 변환] 속성(메타데이터) 기록 오류:', error);
+    return false;
   }
-  frontmatter += '---\n';
-  return frontmatter;
 }
 
 export async function deleteOriginalFile(app: App, file: TFile, quiet = false) {

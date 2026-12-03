@@ -1,4 +1,5 @@
 import { App, Modal } from 'obsidian';
+import { PageRange, parsePageRange } from './utils/pageRange';
 
 export class MarkerOkayCancelDialog extends Modal {
   result: boolean;
@@ -53,7 +54,65 @@ export class MarkerOkayCancelDialog extends Modal {
   }
 }
 
-export type BatchOverwriteChoice = 'overwrite' | 'skip' | 'cancel';
+export type ExistingNoteChoice = 'overwrite' | 'rename' | 'cancel';
+
+// 파일 하나를 변환하는데 같은 이름의 노트가 이미 있을 때 — 덮어쓰기 / 새 이름으로 만들기 / 취소
+export class ExistingNoteDialog extends Modal {
+  private submitted = false;
+
+  constructor(
+    app: App,
+    private notePath: string,
+    /** 「새 이름으로 만들기」를 고르면 쓰게 될 이름(확장자 없음) */
+    private newName: string,
+    private onSubmit: (choice: ExistingNoteChoice) => void
+  ) {
+    super(app);
+  }
+
+  private submit(choice: ExistingNoteChoice) {
+    if (this.submitted) return;
+    this.submitted = true;
+    this.onSubmit(choice);
+    this.close();
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.addClass('a4p-existing-modal');
+    contentEl.createEl('h2', { text: '같은 이름의 노트가 이미 있습니다' });
+    contentEl.createEl('p', { text: `${this.notePath} 노트가 이미 있습니다. 어떻게 할까요?` });
+    const list = contentEl.createEl('ul', { cls: 'a4p-existing-options' });
+    list.createEl('li', { text: '덮어쓰기 — 있던 노트의 내용을 새로 변환한 내용으로 바꿉니다.' });
+    list.createEl('li', {
+      text: `새 이름으로 만들기 — 있던 노트는 그대로 두고 「${this.newName}」 노트를 새로 만듭니다.`,
+    });
+
+    const buttonContainer = contentEl.createEl('div', {
+      attr: { class: 'modal-button-container' },
+    });
+    buttonContainer
+      .createEl('button', { text: '덮어쓰기', attr: { class: 'mod-cta' } })
+      .addEventListener('click', () => this.submit('overwrite'));
+    buttonContainer
+      .createEl('button', { text: '새 이름으로 만들기' })
+      .addEventListener('click', () => this.submit('rename'));
+    buttonContainer
+      .createEl('button', { text: '취소' })
+      .addEventListener('click', () => this.submit('cancel'));
+  }
+
+  onClose() {
+    this.contentEl.empty();
+    // 버튼 없이 닫으면(X·ESC) 취소로 처리 — 기다리던 변환이 멈춰 서지 않게
+    if (!this.submitted) {
+      this.submitted = true;
+      this.onSubmit('cancel');
+    }
+  }
+}
+
+export type BatchOverwriteChoice = 'overwrite' | 'rename' | 'skip' | 'cancel';
 
 // 일괄 변환 시 이미 존재하는 MD 파일 처리를 한 번에 확인
 export class MarkerBatchOverwriteDialog extends Modal {
@@ -84,6 +143,10 @@ export class MarkerBatchOverwriteDialog extends Modal {
     contentEl.createEl('p', {
       text: `${this.collisionCount}개 파일은 같은 이름의 MD 파일이 이미 있습니다. 어떻게 처리할까요?`,
     });
+    contentEl.createEl('p', {
+      cls: 'a4p-modal-hint',
+      text: '「새 이름으로 만들기」는 있던 노트를 그대로 두고 「이름 2」처럼 번호를 붙인 노트를 새로 만듭니다.',
+    });
 
     const buttonContainer = contentEl.createEl('div', {
       attr: { class: 'modal-button-container' },
@@ -91,6 +154,9 @@ export class MarkerBatchOverwriteDialog extends Modal {
     buttonContainer
       .createEl('button', { text: '모두 덮어쓰기', attr: { class: 'mod-cta' } })
       .addEventListener('click', () => this.submit('overwrite'));
+    buttonContainer
+      .createEl('button', { text: '새 이름으로 만들기' })
+      .addEventListener('click', () => this.submit('rename'));
     buttonContainer
       .createEl('button', { text: '해당 파일 건너뛰기' })
       .addEventListener('click', () => this.submit('skip'));
@@ -107,6 +173,70 @@ export class MarkerBatchOverwriteDialog extends Modal {
       this.submitted = true;
       this.onSubmit('cancel');
     }
+  }
+}
+
+// PDF 일부 쪽만 변환할 때 쪽 범위를 묻는 작은 창
+export class PageRangeModal extends Modal {
+  private submitted = false;
+
+  constructor(
+    app: App,
+    private fileName: string,
+    private onSubmit: (range: PageRange) => void
+  ) {
+    super(app);
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.addClass('a4p-pages-modal');
+    contentEl.createEl('h2', { text: 'PDF 일부 쪽만 변환' });
+    contentEl.createEl('p', {
+      text: `${this.fileName} 에서 변환할 쪽을 적어 주세요. 노트는 「이름 (10-35쪽)」처럼 따로 만들어지고, 원본 PDF는 그대로 둡니다.`,
+    });
+    const input = contentEl.createEl('input', {
+      cls: 'a4p-pages-input',
+      attr: { type: 'text', placeholder: '예: 10-35 또는 1-3, 5, 10-12', spellcheck: 'false' },
+    });
+    const messageEl = contentEl.createDiv({ cls: 'a4p-pages-message' });
+
+    const buttonContainer = contentEl.createEl('div', {
+      attr: { class: 'modal-button-container' },
+    });
+    const submit = () => {
+      const parsed = parsePageRange(input.value);
+      if (!parsed.ok) {
+        messageEl.setText(parsed.error);
+        return;
+      }
+      if (!parsed.range) {
+        messageEl.setText('변환할 쪽을 적어 주세요. (전체를 변환하려면 「PDF를 MD로 변환」을 쓰세요)');
+        return;
+      }
+      this.submitted = true;
+      this.close();
+      this.onSubmit(parsed.range);
+    };
+    buttonContainer
+      .createEl('button', { text: '변환', attr: { class: 'mod-cta' } })
+      .addEventListener('click', submit);
+    buttonContainer
+      .createEl('button', { text: '취소' })
+      .addEventListener('click', () => this.close());
+    input.addEventListener('keydown', (evt) => {
+      // 한글 입력 중의 Enter(조합 확정)는 넘긴다
+      if (evt.key === 'Enter' && !evt.isComposing) {
+        evt.preventDefault();
+        submit();
+      }
+    });
+    input.addEventListener('input', () => messageEl.setText(''));
+    window.setTimeout(() => input.focus(), 0);
+  }
+
+  onClose() {
+    this.contentEl.empty();
   }
 }
 

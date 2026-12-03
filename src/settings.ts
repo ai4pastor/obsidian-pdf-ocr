@@ -331,7 +331,10 @@ export class MarkerSettingTab extends PluginSettingTab {
     // setting for whether to write metadata as frontmatter in the markdown file
     const writeMetadataToggle = new Setting(containerEl)
       .setName('메타데이터 기록')
-      .setDesc('마크다운 파일에 frontmatter로 메타데이터를 기록합니다')
+      .setDesc(
+        '변환한 노트의 속성(맨 위 칸)에 원본 파일·원본 형식·쪽수·변환일·변환 엔진을 적습니다(전자책은 책 제목·지은이도). ' +
+          '쪽수는 PDF일 때만 적습니다. 템플릿을 쓰면 템플릿을 적용한 뒤 그 속성에 합쳐 적으므로 템플릿이 넣은 속성은 그대로 남습니다.'
+      )
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.writeMetadata)

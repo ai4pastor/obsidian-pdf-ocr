@@ -150,7 +150,7 @@ export async function convertEpub(
     success: true,
     markdown: parts.join('\n\n') + '\n',
     images: options.withImages ? context.images : {},
-    metadata: { filetype: 'epub', processor: 'a4p-epub', title, author, page_count: chapters.length },
+    metadata: { filetype: 'epub', processor: 'a4p-epub', title, author, chapter_count: chapters.length },
     notes: [...notes, ...context.notes],
   };
 }

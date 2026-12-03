@@ -14,6 +14,7 @@ import { convertLegacyDoc, describeLegacyDocError } from './legacyDoc';
 import { convertLegacyPpt, describeLegacyPptError } from './legacyPpt';
 import { inspectOle, sniff, type SniffKind } from './sniff';
 import { convertHtml } from './textFormats';
+import { formatPageList } from '../utils/pageRange';
 import type { LocalConversionResult } from './types';
 
 export { getOcrSupport } from './ocr';
@@ -49,6 +50,15 @@ export interface LocalConvertOptions {
   extension: string;
   settings: MarkerSettings;
   onStatus?: (message: string) => void;
+  /** PDF 일부 쪽만 변환할 때 — 쪽 번호(1부터, 작은 것부터). PDF 가 아니면 쓰지 않는다 */
+  pages?: number[];
+}
+
+/** 한 노트로 합칠 사진·그림 한 장 */
+export interface ImageSetPart {
+  name: string;
+  extension: string;
+  read(): Promise<ArrayBuffer>;
 }
 
 export async function convertLocally(
@@ -199,10 +209,17 @@ async function convertDocument(
 ): Promise<LocalConversionResult> {
   const status = options.onStatus ?? (() => undefined);
   const notes: string[] = [];
+  // 쪽 범위는 PDF 에만 — 다른 형식은 쪽 경계가 어림값이라 쓰지 않는다
+  const wanted = options.pages && options.pages.length > 0 ? options.pages : undefined;
+  let pageFilter = kind === 'pdf' ? wanted : undefined;
+  if (wanted && !pageFilter) {
+    notes.push('PDF가 아니어서 쪽 범위는 적용하지 않고 전체를 변환했습니다.');
+  }
 
   status('문서를 읽는 중…');
   const result = await withPdfGlobals(() =>
     parse(bytes.slice(0), {
+      pages: pageFilter,
       ocr: false, // kordoc 내장 OCR(네이티브 모듈 필요)은 쓰지 않는다 — 스캔 쪽은 아래에서 컴퓨터 내장 OCR 로
       removeHeaderFooter: !!options.settings.removeHeaderFooter,
       onProgress: (current: number, total: number) => {
@@ -228,8 +245,30 @@ async function convertDocument(
   let ocrPages = new Map<number, OcrPageResult>();
 
   if (result.fileType === 'pdf') {
-    const need = pagesNeedingOcr(result);
-    const total = need.all ? result.pageCount ?? 0 : need.pages.length;
+    // 고른 쪽이 문서 쪽수를 넘는지 — 하나도 안 걸리면 빈 노트 대신 까닭을 알린다
+    const pageCount = result.pageCount ?? 0;
+    if (pageFilter && pageCount > 0) {
+      const inRange = pageFilter.filter((page) => page <= pageCount);
+      if (inRange.length === 0) {
+        return {
+          success: false,
+          error: `이 PDF는 모두 ${pageCount}쪽입니다. 쪽 범위(${formatPageList(pageFilter)})를 다시 확인해 주세요.`,
+          notes: [],
+        };
+      }
+      if (inRange.length < pageFilter.length) {
+        notes.push(`이 PDF는 모두 ${pageCount}쪽이라 ${formatPageList(inRange)}쪽만 변환했습니다.`);
+        pageFilter = inRange;
+      }
+    }
+    const picked = pageFilter;
+    const found = pagesNeedingOcr(result);
+    // 일부 쪽만 변환할 때는 고른 쪽만 글자 인식한다
+    const need = {
+      all: found.all,
+      pages: picked ? found.pages.filter((page) => picked.includes(page)) : found.pages,
+    };
+    const total = need.all ? picked?.length ?? pageCount : need.pages.length;
     if (need.all || need.pages.length > 0) {
       if (!options.settings.ocrEnabled) {
         notes.push(
@@ -245,7 +284,7 @@ async function convertDocument(
             (options.settings.ocrPageImages ?? true) && options.settings.extractContent !== 'text';
           ocrPages = await ocrPdfPages(
             bytes,
-            need.all ? null : need.pages,
+            need.all ? picked ?? null : need.pages,
             support.maxSide,
             withPageImages,
             status
@@ -287,7 +326,10 @@ async function convertDocument(
     images,
     metadata: {
       filetype: result.fileType,
-      page_count: result.pageCount,
+      // 쪽수는 PDF 만 실제 쪽이다(한글은 구역 수, 엑셀은 시트 수라 속성에 적으면 헷갈린다)
+      page_count:
+        result.fileType === 'pdf' ? (pageFilter ? pageFilter.length : result.pageCount) : undefined,
+      page_range: pageFilter ? formatPageList(pageFilter) : undefined,
       processor: `kordoc ${KORDOC_VERSION}`,
     },
     notes,
@@ -386,27 +428,29 @@ function mergeOcrPages(
 
 // ── 그림 파일(png·jpg) ───────────────────────────────────────────
 
-async function convertImage(
-  bytes: ArrayBuffer,
-  options: LocalConvertOptions,
-  kind: SniffKind
-): Promise<LocalConversionResult> {
-  const status = options.onStatus ?? (() => undefined);
-  if (!options.settings.ocrEnabled) {
-    return {
-      success: false,
-      error: '그림 파일은 OCR로만 변환할 수 있습니다. 설정에서 "스캔본·사진 글자 인식(OCR)"을 켜 주세요.',
-      notes: [],
-    };
-  }
-  const support = await getOcrSupport();
-  if (!support.ok) {
-    return { success: false, error: support.message, notes: [] };
-  }
+const IMAGE_OPEN_ERROR = '그림을 열지 못했습니다(손상됐거나 지원하지 않는 그림입니다).';
+const OCR_OFF_ERROR =
+  '그림 파일은 OCR로만 변환할 수 있습니다. 설정에서 "스캔본·사진 글자 인식(OCR)"을 켜 주세요.';
 
+/** 원본 그림도 노트에 넣을지 — 스캔 쪽과 같은 설정을 따른다(텍스트만 추출이면 만들지 않는다) */
+function wantsEmbeddedImage(settings: MarkerSettings): boolean {
+  return (settings.ocrPageImages ?? true) && settings.extractContent !== 'text';
+}
+
+/**
+ * 그림 한 장을 글자 인식용 PNG(+ 노트에 넣을 JPEG)로 준비한다.
+ * 아이폰 사진(HEIC)·TIFF 는 브라우저가 못 열어 맥 내장 도구로 JPEG 로 바꿔 읽는다.
+ */
+async function prepareImage(
+  bytes: ArrayBuffer,
+  extension: string,
+  kind: SniffKind,
+  maxSide: number,
+  withImage: boolean,
+  status?: (message: string) => void
+): Promise<{ png: Uint8Array; jpeg?: Uint8Array } | { error: string }> {
   let data = bytes;
-  let extension = options.extension;
-  // 아이폰 사진(HEIC)·TIFF 는 브라우저가 못 연다 — 맥은 내장 도구로 JPEG 로 바꿔 읽는다
+  let ext = extension;
   const needsOsTool =
     kind === 'heic' ||
     kind === 'tiff' ||
@@ -414,50 +458,53 @@ async function convertImage(
   if (needsOsTool) {
     if (process.platform !== 'darwin') {
       return {
-        success: false,
         error: '이 컴퓨터(윈도우)에서는 아직 HEIC·TIFF 그림을 읽지 못합니다. JPG나 PNG로 바꿔서 넣어 주세요.',
-        notes: [],
       };
     }
-    status('그림 형식을 바꾸는 중…');
+    status?.('그림 형식을 바꾸는 중…');
     try {
       const jpeg = await convertImageWithMacSips(bytes, kind === 'tiff' ? 'tiff' : 'heic');
       data = jpeg.buffer.slice(jpeg.byteOffset, jpeg.byteOffset + jpeg.byteLength) as ArrayBuffer;
-      extension = 'jpg';
+      ext = 'jpg';
     } catch (error) {
       console.error('[A4P 문서 변환] 그림 형식 바꾸기 실패:', error);
-      return {
-        success: false,
-        error: '그림을 열지 못했습니다(손상됐거나 지원하지 않는 그림입니다).',
-        notes: [],
-      };
+      return { error: IMAGE_OPEN_ERROR };
     }
   }
-
-  status('그림에서 글자를 읽는 중…');
-  // 원본 그림도 노트에 넣을지 — 스캔 쪽과 같은 설정을 따른다(텍스트만 추출이면 만들지 않는다)
-  const withImage =
-    (options.settings.ocrPageImages ?? true) && options.settings.extractContent !== 'text';
-  let png: Uint8Array;
-  let photo: Uint8Array | undefined;
   try {
-    const converted = await imageFileToOcrImages(
-      data,
-      extension,
-      support.maxSide,
-      withImage ? PAGE_IMAGE_LONG_SIDE : undefined
-    );
-    png = converted.png;
-    photo = converted.jpeg;
+    return await imageFileToOcrImages(data, ext, maxSide, withImage ? PAGE_IMAGE_LONG_SIDE : undefined);
   } catch (error) {
     console.error('[A4P 문서 변환] 그림 열기 실패:', error);
-    return {
-      success: false,
-      error: '그림을 열지 못했습니다(손상됐거나 지원하지 않는 그림입니다).',
-      notes: [],
-    };
+    return { error: IMAGE_OPEN_ERROR };
   }
-  const [page] = await recognizePngs([png]);
+}
+
+async function convertImage(
+  bytes: ArrayBuffer,
+  options: LocalConvertOptions,
+  kind: SniffKind
+): Promise<LocalConversionResult> {
+  const status = options.onStatus ?? (() => undefined);
+  if (!options.settings.ocrEnabled) {
+    return { success: false, error: OCR_OFF_ERROR, notes: [] };
+  }
+  const support = await getOcrSupport();
+  if (!support.ok) {
+    return { success: false, error: support.message, notes: [] };
+  }
+
+  const prepared = await prepareImage(
+    bytes,
+    options.extension,
+    kind,
+    support.maxSide,
+    wantsEmbeddedImage(options.settings),
+    status
+  );
+  if ('error' in prepared) return { success: false, error: prepared.error, notes: [] };
+
+  status('그림에서 글자를 읽는 중…');
+  const [page] = await recognizePngs([prepared.png]);
   const text = linesToMarkdown(page?.lines ?? []);
   if (!text.trim()) {
     return { success: false, error: '그림에서 글자를 찾지 못했습니다.', notes: [] };
@@ -465,8 +512,8 @@ async function convertImage(
   // 원본 그림을 글 위에 둔다(원본과 대조하기 쉽게) — 스캔 쪽과 같은 방식
   const images: Record<string, Uint8Array> = {};
   let markdown = text;
-  if (photo) {
-    images[PHOTO_IMAGE_NAME] = photo;
+  if (prepared.jpeg) {
+    images[PHOTO_IMAGE_NAME] = prepared.jpeg;
     markdown = `![${PHOTO_IMAGE_NAME}](${PHOTO_IMAGE_NAME})\n\n${text}`;
   }
   return {
@@ -475,6 +522,116 @@ async function convertImage(
     images,
     metadata: { filetype: options.extension, processor: support.label },
     notes: [],
+  };
+}
+
+/** 알림에 넣을 이름 목록 — 많으면 앞의 몇 개만 */
+function nameList(names: string[], limit = 5): string {
+  const shown = names.slice(0, limit).join(', ');
+  return names.length > limit ? `${shown} 외 ${names.length - limit}장` : shown;
+}
+
+/**
+ * 사진·그림 여러 장을 차례대로 읽어 한 노트로 합친다 — 장마다 「원본 그림 + 읽은 글」.
+ * 글자를 못 찾은 장은 그림만 넣고, 열지 못한 장은 빼고 알린다.
+ */
+export async function convertImageSet(
+  parts: ImageSetPart[],
+  options: { settings: MarkerSettings; onStatus?: (message: string) => void }
+): Promise<LocalConversionResult> {
+  const status = options.onStatus ?? (() => undefined);
+  if (parts.length === 0) return { success: false, error: '합칠 그림이 없습니다.', notes: [] };
+  if (!options.settings.ocrEnabled) {
+    return { success: false, error: OCR_OFF_ERROR, notes: [] };
+  }
+  const support = await getOcrSupport();
+  if (!support.ok) {
+    return { success: false, error: support.message, notes: [] };
+  }
+
+  const withImage = wantsEmbeddedImage(options.settings);
+  const digits = Math.max(3, String(parts.length).length);
+  const sections: string[] = [];
+  const images: Record<string, Uint8Array> = {};
+  const unreadable: string[] = [];
+  const noText: string[] = [];
+  let firstError = '';
+  let withText = 0;
+
+  for (let start = 0; start < parts.length; start += OCR_CHUNK) {
+    const chunk = parts.slice(start, start + OCR_CHUNK);
+    status(`사진에서 글자를 읽는 중… (${start + chunk.length}/${parts.length}장)`);
+    const prepared: ({ png: Uint8Array; jpeg?: Uint8Array } | null)[] = [];
+    for (const part of chunk) {
+      let ready: { png: Uint8Array; jpeg?: Uint8Array } | { error: string };
+      try {
+        const bytes = await part.read();
+        ready =
+          bytes.byteLength === 0
+            ? { error: '빈 파일입니다.' }
+            : await prepareImage(bytes, part.extension, sniff(bytes), support.maxSide, withImage);
+      } catch (error) {
+        console.error(`[A4P 문서 변환] ${part.name} 읽기 실패:`, error);
+        ready = { error: IMAGE_OPEN_ERROR };
+      }
+      if ('error' in ready) {
+        unreadable.push(part.name);
+        firstError = firstError || ready.error;
+        prepared.push(null);
+      } else {
+        prepared.push(ready);
+      }
+    }
+    const usable = prepared.filter((item): item is { png: Uint8Array; jpeg?: Uint8Array } => !!item);
+    const recognized = usable.length > 0 ? await recognizePngs(usable.map((item) => item.png)) : [];
+    let cursor = 0;
+    chunk.forEach((part, index) => {
+      const item = prepared[index];
+      if (!item) return;
+      const text = linesToMarkdown(recognized[cursor++]?.lines ?? []);
+      const pieces: string[] = [];
+      if (item.jpeg) {
+        const filename = `photo_${String(start + index + 1).padStart(digits, '0')}.jpg`;
+        images[filename] = item.jpeg;
+        pieces.push(`![${filename}](${filename})`);
+      }
+      if (text.trim()) {
+        pieces.push(text);
+        withText++;
+      } else {
+        noText.push(part.name);
+      }
+      if (pieces.length > 0) sections.push(pieces.join('\n\n'));
+    });
+  }
+
+  if (unreadable.length === parts.length) {
+    return { success: false, error: firstError || IMAGE_OPEN_ERROR, notes: [] };
+  }
+  if (withText === 0) {
+    return { success: false, error: `사진 ${parts.length - unreadable.length}장에서 글자를 찾지 못했습니다.`, notes: [] };
+  }
+
+  const notes = [`사진 ${parts.length - unreadable.length}장을 ${support.label}로 읽어 한 노트로 합쳤습니다.`];
+  if (noText.length > 0) {
+    notes.push(
+      `글자를 찾지 못한 ${noText.length}장은 ${withImage ? '그림만 넣었습니다' : '넣지 않았습니다'}: ${nameList(noText)}`
+    );
+  }
+  if (unreadable.length > 0) {
+    notes.push(`열지 못한 ${unreadable.length}장은 뺐습니다: ${nameList(unreadable)}`);
+  }
+  const extensions = [...new Set(parts.map((part) => part.extension).filter(Boolean))];
+  return {
+    success: true,
+    markdown: sections.join('\n\n'),
+    images,
+    metadata: {
+      filetype: extensions.join('·') || '그림',
+      page_count: parts.length - unreadable.length,
+      processor: support.label,
+    },
+    notes,
   };
 }
 

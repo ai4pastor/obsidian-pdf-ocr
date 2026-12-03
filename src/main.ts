@@ -6,6 +6,7 @@ import {
   MarkerOkayCancelDialog,
   MarkerBatchOverwriteDialog,
   BatchOverwriteChoice,
+  PageRangeModal,
 } from './modals';
 import { convertBibleReferences } from './utils/bibleLinks';
 import {
@@ -14,7 +15,6 @@ import {
   Converter,
   ConvertOptions,
   sourceFromVaultFile,
-  targetMdPath,
 } from './converter';
 import { MistralAIConverter } from './converters/mistralaiConverter';
 import {
@@ -26,7 +26,9 @@ import {
 } from './local/localConverter';
 import { ImportModal } from './importModal';
 import { isSelfWrite } from './utils/selfWrites';
+import { noteExists, renameCollidingSources } from './utils/fileUtils';
 import { cleanFolderPath } from './utils/names';
+import { PageRange, parsePageRange } from './utils/pageRange';
 import { sleep, yieldToUi } from './utils/yield';
 
 // Mistral OCR 이 받는 형식 (이 밖의 형식은 Mistral 엔진을 골라도 로컬로 변환)
@@ -194,7 +196,15 @@ export default class Marker extends Plugin {
       }
     };
     const sizeBefore = await sizeOf();
-    await this.convertFiles([file]);
+    // 같은 변환 대상을 뒤의 재변환에도 쓴다 — 같은 이름 노트가 있어 「새 이름으로 만들기」를 골랐다면 그 이름을 그대로 따른다
+    const source = sourceFromVaultFile(this.app, file);
+    const report: ConversionReport = { notes: [] };
+    if (this.isBusy()) {
+      new Notice(`${source.name}: 앞선 변환이 끝나면 이어서 변환합니다`);
+    }
+    await this.enqueue(() => this.convertSource(source, { openAfterConversion: true, report }));
+    // 같은 이름 노트를 덮어쓰지 않기로 했으면 뒤늦게 다시 변환해 덮어쓰지도 않는다
+    if (report.skipped) return;
 
     await sleep(WATCH_RECHECK_MS);
     const current = this.app.vault.getAbstractFileByPath(path);
@@ -205,7 +215,9 @@ export default class Marker extends Plugin {
     const again = this.app.vault.getAbstractFileByPath(path);
     if (!(again instanceof TFile)) return;
     new Notice(`감시 폴더: ${again.name} 파일이 뒤늦게 더 들어와 다시 변환합니다`, 8000);
-    const source = sourceFromVaultFile(this.app, again);
+    source.size = again.stat.size;
+    source.read = () => this.app.vault.readBinary(again);
+    source.vaultFile = again;
     await this.enqueue(() =>
       this.convertSource(source, { overwriteExisting: true, openAfterConversion: false })
     );
@@ -255,6 +267,14 @@ export default class Marker extends Plugin {
             await this.convertFiles([file]);
           });
         });
+        if (file.extension.toLowerCase() === 'pdf') {
+          menu.addItem((item) => {
+            item.setIcon('scissors');
+            item.setTitle('PDF 일부 쪽만 MD로 변환…');
+            item.setSection('action');
+            item.onClick(() => this.askPdfPages(file));
+          });
+        }
       })
     );
 
@@ -274,6 +294,19 @@ export default class Marker extends Plugin {
             await this.convertFiles(validFiles);
           });
         });
+
+        // 사진·그림을 2장 이상 골랐으면 한 노트로 합치는 메뉴도 보여 준다
+        const images = validFiles.filter((file) => this.isImageExtension(file.extension));
+        if (images.length >= 2) {
+          menu.addItem((item) => {
+            item.setIcon('image-plus');
+            item.setTitle(`사진 ${images.length}장을 한 노트로 합쳐 변환`);
+            item.setSection('action');
+            item.onClick(async (): Promise<void> => {
+              await this.convertImageSet(images);
+            });
+          });
+        }
       })
     );
   }
@@ -349,18 +382,12 @@ export default class Marker extends Plugin {
 
     // 파일 하나는 예전처럼 알림으로 진행을 보여 주고, 같은 이름 노트가 있으면 그때 묻는다
     if (sources.length === 1) {
-      const source = sources[0];
-      if (this.isBusy()) {
-        new Notice(`${source.name}: 앞선 변환이 끝나면 이어서 변환합니다`);
-      }
-      await this.enqueue(() => this.convertSource(source, { openAfterConversion: true }));
+      await this.convertSingle(sources[0]);
       return;
     }
 
     // 이미 같은 이름의 MD가 있는 파일은 다이얼로그 한 번으로 일괄 처리
-    const collides = (source: ConversionSource) =>
-      this.app.vault.getAbstractFileByPath(targetMdPath(source)) instanceof TFile;
-    const collisions = new Set(sources.filter(collides));
+    const collisions = new Set(sources.filter((source) => noteExists(this.app, source)));
 
     let targets = sources;
     const presetResults: BatchItemResult[] = [];
@@ -370,6 +397,8 @@ export default class Marker extends Plugin {
         new MarkerBatchOverwriteDialog(this.app, collisions.size, resolve).open()
       );
       if (choice === 'cancel') return;
+      // 새 이름으로 — 있던 노트는 그대로 두고 「이름 2」처럼 번호를 붙여 만든다
+      if (choice === 'rename') renameCollidingSources(this.app, sources);
       if (choice === 'skip') {
         targets = sources.filter((source) => !collisions.has(source));
         for (const source of collisions) {
@@ -402,6 +431,86 @@ export default class Marker extends Plugin {
       progress.hide();
     }
     this.showBatchSummary([...presetResults, ...results]);
+  }
+
+  /** 변환 대상 하나를 알림으로 진행을 보여 주며 변환한다 — 같은 이름 노트가 있으면 변환기가 묻는다 */
+  private async convertSingle(source: ConversionSource): Promise<boolean> {
+    if (this.isBusy()) {
+      new Notice(`${source.name}: 앞선 변환이 끝나면 이어서 변환합니다`);
+    }
+    return this.enqueue(() => this.convertSource(source, { openAfterConversion: true }));
+  }
+
+  // ── PDF 일부 쪽만 ─────────────────────────────────────────────
+
+  /** 쪽 범위를 묻는 창을 띄우고, 받으면 그 쪽만 변환한다 */
+  private askPdfPages(file: TFile) {
+    if (this.settings.conversionEngine === 'mistral') {
+      new Notice(
+        '쪽 범위 변환은 로컬 엔진에서만 됩니다. 설정에서 변환 엔진을 「로컬」로 바꾼 뒤 다시 해 주세요.',
+        8000
+      );
+      return;
+    }
+    new PageRangeModal(this.app, file.name, (range) => void this.convertPdfPages(file, range)).open();
+  }
+
+  /**
+   * 볼트 안 PDF 의 일부 쪽만 변환한다. 노트는 「강의안 (10-35쪽)」처럼 따로 만들어
+   * 전체 변환본을 덮어쓰지 않고, 원본 삭제 설정은 적용하지 않는다. 범위는 「10-35」 같은 글로 줘도 된다.
+   */
+  public async convertPdfPages(file: TFile, range: PageRange | string): Promise<boolean> {
+    let pages: PageRange;
+    if (typeof range === 'string') {
+      const parsed = parsePageRange(range);
+      if (!parsed.ok || !parsed.range) {
+        new Notice(parsed.ok ? '변환할 쪽을 적어 주세요.' : `PDF 쪽 범위: ${parsed.error}`, 8000);
+        return false;
+      }
+      pages = parsed.range;
+    } else {
+      pages = range;
+    }
+    const source = sourceFromVaultFile(this.app, file);
+    source.pages = pages;
+    source.basename = `${source.basename} (${pages.label}쪽)`;
+    return this.convertSingle(source);
+  }
+
+  // ── 사진 여러 장을 한 노트로 ──────────────────────────────────
+
+  private isImageExtension(extension: string): boolean {
+    return LOCAL_IMAGE_EXTENSIONS.includes((extension || '').toLowerCase());
+  }
+
+  /**
+   * 볼트 안 사진·그림 여러 장을 이름순으로 읽어 한 노트로 합친다.
+   * 노트는 첫 그림이 있는 폴더에 「첫 그림 이름 모음」으로 만들고, 원본 그림은 지우지 않는다.
+   */
+  public async convertImageSet(files: TFile[]): Promise<boolean> {
+    const images = files
+      .filter((file) => this.isImageExtension(file.extension))
+      .sort((a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true }));
+    if (images.length < 2) {
+      new Notice('한 노트로 합치려면 사진·그림을 2장 이상 골라 주세요.');
+      return false;
+    }
+    const first = sourceFromVaultFile(this.app, images[0]);
+    const source: ConversionSource = {
+      name: `${images[0].name} 외 ${images.length - 1}장`,
+      basename: `${first.basename} 모음`,
+      extension: first.extension,
+      size: images.reduce((sum, file) => sum + file.stat.size, 0),
+      folderPath: first.folderPath,
+      read: first.read,
+      parts: images.map((file) => ({
+        name: file.name,
+        extension: file.extension.toLowerCase(),
+        size: file.stat.size,
+        read: () => this.app.vault.readBinary(file),
+      })),
+    };
+    return this.convertSingle(source);
   }
 
   /**
@@ -507,9 +616,10 @@ export default class Marker extends Plugin {
     );
   }
 
-  /** 파일마다 쓸 변환기 — Mistral 엔진을 골랐어도 Mistral 이 못 읽는 형식(HWP 등)은 로컬로 */
+  /** 파일마다 쓸 변환기 — Mistral 엔진을 골랐어도 Mistral 이 못 읽는 형식(HWP 등)과 여러 장 합치기는 로컬로 */
   private getConverterFor(source: ConversionSource): Converter {
     if (
+      !source.parts &&
       this.settings.conversionEngine === 'mistral' &&
       MISTRAL_EXTENSIONS.includes(source.extension)
     ) {
@@ -581,6 +691,19 @@ export default class Marker extends Plugin {
         if (checking) return true;
 
         void this.convertFiles([activeFile]);
+      },
+    });
+
+    this.addCommand({
+      id: 'convert-pdf-pages',
+      name: 'PDF 일부 쪽만 MD로 변환',
+      checkCallback: (checking: boolean) => {
+        const activeFile = this.app.workspace.getActiveFile();
+        if (!activeFile || activeFile.extension.toLowerCase() !== 'pdf') return false;
+
+        if (checking) return true;
+
+        this.askPdfPages(activeFile);
       },
     });
 

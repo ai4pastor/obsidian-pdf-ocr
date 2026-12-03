@@ -1,5 +1,4 @@
 import { App, Notice } from 'obsidian';
-import { applyTemplaterTemplate } from '../utils/templater';
 import { Mistral } from '@mistralai/mistralai';
 import { MarkerSettings } from '../settings';
 import {
@@ -9,7 +8,6 @@ import {
   ConvertOptions,
   reportFailure,
   say,
-  targetMdPath,
 } from '../converter';
 import { ConverterSettingDefinition } from '../utils/converterSettingsUtils';
 import { checkForExistingFiles } from '../utils/fileUtils';
@@ -59,6 +57,14 @@ export class MistralAIConverter extends BaseConverter {
     source: ConversionSource,
     options?: ConvertOptions
   ): Promise<boolean> {
+    // 쪽 범위는 로컬 엔진만 — 파일을 올리기 전에 거절한다(전체 쪽 요금이 나가지 않게)
+    if (source.pages) {
+      return reportFailure(
+        options,
+        source,
+        '쪽 범위 변환은 로컬 엔진에서만 됩니다. 설정에서 변환 엔진을 「로컬」로 바꾼 뒤 다시 해 주세요.'
+      );
+    }
     const folderPath = await this.prepareConversion(settings, source);
     if (folderPath === null) {
       if (options?.report && !options.report.error) {
@@ -173,15 +179,12 @@ export class MistralAIConverter extends BaseConverter {
 
       if (!ok) return false;
 
-      // 템플릿 자동 적용 (Templater 플러그인 사용)
-      if (settings.templaterTemplate) {
-        await applyTemplaterTemplate(
-          app,
-          settings.templaterTemplate,
-          targetMdPath(source),
-          options?.openAfterConversion ?? true
-        );
+      // 쪽수는 PDF 일 때만 속성에 적는다(다른 형식은 Mistral 이 나눈 덩어리 수라 실제 쪽과 다를 수 있다)
+      if (source.extension !== 'pdf' && conversionResult.metadata) {
+        delete conversionResult.metadata.page_count;
       }
+      // 템플릿 자동 적용(Templater) → 메타데이터 기록
+      await this.finishNote(app, settings, conversionResult, source, options);
 
       say(options, 'MistralAI OCR 변환이 완료되었습니다');
       return true;
