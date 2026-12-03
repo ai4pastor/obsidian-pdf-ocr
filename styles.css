@@ -161,3 +161,14 @@
   padding: 2px 10px;
   height: auto;
 }
+
+.a4p-import-pick-row {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+}
+
+.a4p-import-item-origin {
+  color: var(--text-faint);
+  font-size: 0.85em;
+}

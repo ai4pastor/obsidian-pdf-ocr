@@ -156,12 +156,35 @@
         for (const item of manifest) {
           transfer.items.add(new File([fs.readFileSync(path.join(samples, item.file))], item.file));
         }
-        const input = modal.querySelector('input[type=file]');
+        const input = modal.querySelector('input[type=file]:not([webkitdirectory])');
         input.files = transfer.files;
         input.dispatchEvent(new Event('change'));
-        await nsleep(300);
+        await nsleep(1200);
         const rows = () => Array.from(modal.querySelectorAll('.a4p-import-item'));
-        check(G, '고른 파일이 모두 목록에 들어온다', rows().length === manifest.length, `${rows().length}/${manifest.length}`);
+        // 압축 파일은 안의 변환할 수 있는 파일 수만큼 줄이 생긴다
+        const expectedRows = manifest.reduce((sum, item) => sum + (item.inner ? item.inner.length : 1), 0);
+        check(G, '고른 파일이 모두 목록에 들어온다(압축 파일은 풀어서)', rows().length === expectedRows, `${rows().length}/${expectedRows}`);
+
+        // 폴더 고르기: 변환할 수 없는 파일은 빼고 받는다
+        const folderInput = modal.querySelector('input[webkitdirectory]');
+        if (folderInput) {
+          const folderTransfer = new DataTransfer();
+          folderTransfer.items.add(new File(['폴더에서 온 글\n'], '폴더 속 글.txt'));
+          folderTransfer.items.add(new File(['x'], '폴더 속 모르는 것.xyz'));
+          folderTransfer.items.add(new File(['x'], '.숨김파일'));
+          folderInput.files = folderTransfer.files;
+          folderInput.dispatchEvent(new Event('change'));
+          await nsleep(500);
+          const names = rows().map((row) => row.querySelector('.a4p-import-item-name').textContent);
+          check(
+            G,
+            '폴더 고르기는 변환할 수 있는 파일만 받는다',
+            rows().length === expectedRows + 1 && names.some((n) => n.startsWith('폴더 속 글.txt')) && !names.some((n) => n.includes('모르는 것')),
+            `${rows().length}/${expectedRows + 1}`
+          );
+        } else {
+          check(G, '폴더 고르기 입력이 있다', false);
+        }
         check(G, '넣을 폴더가 미리 채워진다', modal.querySelector('.a4p-import-folder').value === DEST);
         clickButton(modal, '변환 시작');
         await nsleep(600);
@@ -177,13 +200,25 @@
         check(G, '끝까지 변환된다', finished, modal.querySelector('.a4p-import-summary')?.textContent);
         const byName = new Map(
           rows().map((row) => [
-            row.querySelector('.a4p-import-item-name').textContent.normalize('NFC'),
+            // 이름 뒤의 「 · 출처」 표시는 뗀다
+            row.querySelector('.a4p-import-item-name').firstChild.textContent.normalize('NFC'),
             { state: row.getAttribute('data-state'), status: row.querySelector('.a4p-import-item-status').textContent },
           ])
         );
+        const expectations = [];
         for (const item of manifest) {
+          if (item.inner) {
+            for (const inner of item.inner) {
+              expectations.push({ ...inner, file: inner.name, expect: 'ok', label: `${item.file} › ${inner.name}` });
+            }
+          } else {
+            expectations.push(item);
+          }
+        }
+        expectations.push({ file: '폴더 속 글.txt', expect: 'ok', includes: ['폴더에서 온 글'] });
+        for (const item of expectations) {
           const row = byName.get(item.file.normalize('NFC'));
-          const label = item.file.normalize('NFC');
+          const label = (item.label || item.file).normalize('NFC');
           if (!row) {
             check(G, label, false, '목록에 없음');
             continue;
@@ -198,7 +233,7 @@
             continue;
           }
           // ok · ocr
-          const noteName = item.noteName || label.replace(/\.[^.]+$/, '');
+          const noteName = item.noteName || item.file.normalize('NFC').replace(/\.[^.]+$/, '');
           const notePath = `${DEST}/${noteName}.md`;
           const text = await readNote(notePath);
           const problems = [];

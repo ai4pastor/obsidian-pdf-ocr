@@ -56,6 +56,8 @@ function evalInVault(code) {
 }
 
 function reloadPlugin() {
+	// 플러그인 목록의 버전 정보도 새로 읽힌다(안 그러면 옛 버전 번호로 보인다)
+	evalInVault(`(app.plugins.loadManifests(), 'ok')`);
 	obsidian('plugin:disable', `id=${PLUGIN_ID}`, 'filter=community');
 	obsidian('plugin:enable', `id=${PLUGIN_ID}`, 'filter=community');
 }
@@ -185,6 +187,21 @@ async function makeSamples() {
 		add('시험용 전자책.epub', epubBytes, 'ok', {
 			includes: ['# 첫째 장 은혜의 시작', '첫째 장 본문입니다', '다음 장으로', '# 둘째 장 믿음의 걸음', 'img-1.png'],
 			excludes: ['ch2.xhtml'],
+		});
+	}
+
+	// ── 압축 파일(zip) — 안의 변환할 수 있는 파일만 풀어 받는다 ──
+	{
+		const zip = new JSZip();
+		zip.file('공문 본문.txt', '압축 안의 공문 본문입니다\n');
+		zip.file('붙임/참석자 명단.csv', '이름,직분\n김하늘,집사\n');
+		zip.file('__MACOSX/._공문 본문.txt', 'x');
+		zip.file('붙임/알 수 없는 것.xyz', 'x');
+		add('공문 묶음.zip', await zip.generateAsync({ type: 'nodebuffer' }), 'zip', {
+			inner: [
+				{ name: '공문 본문.txt', noteName: '공문 본문', includes: ['압축 안의 공문 본문입니다'] },
+				{ name: '참석자 명단.csv', noteName: '참석자 명단', includes: ['| 김하늘 | 집사 |'] },
+			],
 		});
 	}
 
