@@ -183,7 +183,7 @@ export class ImportModal extends Modal {
     this.summaryEl = contentEl.createDiv({ cls: 'a4p-import-summary' });
     const buttons = contentEl.createDiv({ cls: 'modal-button-container' });
     this.startButton = buttons.createEl('button', { text: '변환 시작', cls: 'mod-cta' });
-    this.startButton.addEventListener('click', () => void this.start());
+    this.startButton.addEventListener('click', () => void (this.phase === 'done' ? this.retryFailed() : this.start()));
     this.closeButton = buttons.createEl('button', { text: '닫기' });
     this.closeButton.addEventListener('click', () => this.onCloseButton());
 
@@ -436,7 +436,8 @@ export class ImportModal extends Modal {
   }
 
   private renderControls() {
-    const ready = this.items.filter((item) => item.supported).length;
+    const ready = this.items.filter((item) => item.supported && item.state === 'waiting').length;
+    const retryable = this.items.filter((item) => item.state === 'failed' || item.state === 'cancelled').length;
     const unsupported = this.items.length - ready;
     const selecting = this.phase === 'select';
 
@@ -446,10 +447,17 @@ export class ImportModal extends Modal {
     this.folderInput.disabled = !selecting;
     this.keepOriginalInput.disabled = !selecting;
 
-    this.startButton.style.display = this.phase === 'done' ? 'none' : '';
-    this.startButton.disabled = !selecting || ready === 0;
+    // 끝난 뒤에는 실패·취소한 파일이 있을 때만 「다시 시도」 단추로 남긴다
+    this.startButton.style.display = this.phase === 'done' && retryable === 0 ? 'none' : '';
+    this.startButton.disabled = this.phase === 'done' ? false : !selecting || ready === 0;
     this.startButton.setText(
-      this.phase === 'running' ? '변환 중…' : ready > 0 ? `${ready}개 변환 시작` : '변환 시작'
+      this.phase === 'done'
+        ? `실패한 ${retryable}개 다시 시도`
+        : this.phase === 'running'
+        ? '변환 중…'
+        : ready > 0
+        ? `${ready}개 변환 시작`
+        : '변환 시작'
     );
     this.closeButton.setText(this.phase === 'running' ? '남은 파일 취소' : '닫기');
     this.closeButton.disabled = this.phase === 'running' && this.cancelRequested;
@@ -488,7 +496,7 @@ export class ImportModal extends Modal {
     const folderPath = folder ? folder + '/' : '';
     const keepOriginal = this.keepOriginalInput.checked;
 
-    let targets = this.items.filter((item) => item.supported);
+    let targets = this.items.filter((item) => item.supported && item.state === 'waiting');
     if (targets.length === 0) return;
 
     let sources = targets.map((item) => this.toSource(item, folderPath));
@@ -575,6 +583,20 @@ export class ImportModal extends Modal {
       },
     });
     this.finish();
+  }
+
+  /** 실패했거나 취소된 파일만 다시 변환한다(이미 된 파일은 그대로 둔다) */
+  private async retryFailed() {
+    if (this.phase !== 'done') return;
+    for (const item of this.items) {
+      if (item.state === 'failed' || item.state === 'cancelled') {
+        item.state = 'waiting';
+        item.detail = '';
+      }
+    }
+    this.phase = 'select';
+    this.render();
+    await this.start();
   }
 
   private finish() {

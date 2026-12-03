@@ -60,7 +60,11 @@ export interface MarkerSettings {
   // 본문에서 성경 구절을 [[책장_절]] 위키링크로 자동 변환
   bibleLinkConvert?: boolean;
   // 감시 폴더 — 이 폴더에 새 파일이 들어오면 자동 변환 (빈 값이면 사용 안 함)
+  // watchFolder 는 첫 번째 감시 폴더(옛 판과 맞추려고 남겨 둠), watchFolders 가 전체 목록
   watchFolder?: string;
+  watchFolders?: string[];
+  // 감시 폴더의 하위 폴더에 들어오는 파일도 변환
+  watchSubfolders?: boolean;
   // 변환 엔진 — local: 컴퓨터 안에서 변환(kordoc, 무료·오프라인) / mistral: Mistral OCR API(유료)
   conversionEngine?: 'local' | 'mistral';
   // 로컬 엔진: 스캔본 쪽·그림 파일을 컴퓨터 내장 OCR(맥 Apple Vision·윈도우 OCR)로 읽기
@@ -101,6 +105,7 @@ export const DEFAULT_SETTINGS: MarkerSettings = {
   templaterTemplate: '',
   bibleLinkConvert: true,
   watchFolder: '',
+  watchSubfolders: false,
   conversionEngine: 'local',
   ocrEnabled: true,
   removeHeaderFooter: false,
@@ -111,6 +116,8 @@ export const DEFAULT_SETTINGS: MarkerSettings = {
 
 export class MarkerSettingTab extends PluginSettingTab {
   plugin: Marker;
+  /** 감시 폴더 목록 끝에 그려 둔 빈 칸 수([폴더 추가]로 늘림 — 저장되지 않는 화면 상태) */
+  private blankWatchRows = 0;
   constructor(app: App, plugin: Marker) {
     super(app, plugin);
   }
@@ -404,49 +411,108 @@ export class MarkerSettingTab extends PluginSettingTab {
     // ── 감시 폴더 자동 변환 ──
     containerEl.createEl('h3', { text: '감시 폴더 자동 변환' });
 
+    containerEl.createEl('p', {
+      text:
+        '감시 폴더에 새 파일(HWP·PDF·DOCX·이미지 등)이 들어오면 자동으로 MD 변환과 템플릿 적용까지 실행합니다. ' +
+        '파일이 다 들어올 때까지 기다렸다가 한 번에 하나씩 차례로 변환합니다. ' +
+        (usesMistral ? 'Mistral 엔진은 파일을 넣는 즉시 API 요금이 발생하니 주의하세요. ' : '') +
+        '이미 있던 파일은 변환하지 않고, 새로 들어오는 파일만 변환합니다.',
+      attr: { style: 'color: var(--text-muted); font-size: 0.9em;' },
+    });
+
+    const folders = this.plugin.getWatchFolderList();
+    const saveFolders = async (next: string[]) => {
+      this.plugin.setWatchFolderList(next);
+      await this.plugin.saveSettings();
+    };
+    // 저장된 폴더 뒤에 [폴더 추가]로 늘린 빈 칸을 붙인다. 하나도 없으면 빈 칸 하나는 늘 보여 준다
+    const blanks = folders.length === 0 ? Math.max(1, this.blankWatchRows) : this.blankWatchRows;
+    const rows = [...folders, ...new Array<string>(blanks).fill('')];
+    const current = [...rows];
+    rows.forEach((folderValue, index) => {
+      let stillBlank = folderValue === '';
+      new Setting(containerEl)
+        .setName(rows.length > 1 ? `감시 폴더 ${index + 1}` : '감시 폴더')
+        .setDesc(index === 0 ? '비워 두면 사용하지 않습니다.' : '')
+        .addText((text) => {
+          text
+            .setPlaceholder('예: inbox/ocr')
+            .setValue(folderValue)
+            .onChange(async (value) => {
+              current[index] = value.trim();
+              // 빈 칸에 폴더가 적히면 그 칸은 이제 저장된 폴더다
+              if (stillBlank && current[index]) {
+                stillBlank = false;
+                this.blankWatchRows = Math.max(0, this.blankWatchRows - 1);
+              }
+              await saveFolders(current);
+            });
+          // 폴더 경로 자동완성 — 클릭/입력 시 볼트 폴더 목록 제안
+          new FolderSuggest(this.app, text.inputEl);
+        })
+        .addButton((btn) =>
+          btn.setButtonText('검증').onClick(() => {
+            const folderPath = (current[index] || '').trim().replace(/^\/+|\/+$/g, '');
+            if (!folderPath) {
+              new Notice('감시 폴더가 비어 있습니다 (사용 안 함)');
+              return;
+            }
+            const folder = this.app.vault.getAbstractFileByPath(folderPath);
+            if (!(folder instanceof TFolder)) {
+              new Notice(`폴더를 찾을 수 없습니다: ${folderPath}`);
+              return;
+            }
+            const deep = !!this.plugin.settings.watchSubfolders;
+            const count = (target: TFolder): number =>
+              target.children.reduce(
+                (sum, child) =>
+                  sum +
+                  (child instanceof TFile && this.plugin.isConvertible(child)
+                    ? 1
+                    : deep && child instanceof TFolder
+                    ? count(child)
+                    : 0),
+                0
+              );
+            new Notice(
+              `✓ 폴더 확인: ${folderPath} — 지금 들어 있는 변환 가능 파일 ${count(folder)}개` +
+                (deep ? '(하위 폴더 포함)' : '') +
+                ' (이미 있던 파일은 자동 변환하지 않고, 새로 들어오는 파일만 변환합니다)',
+              8000
+            );
+          })
+        )
+        .addExtraButton((btn) =>
+          btn
+            .setIcon('x')
+            .setTooltip('이 감시 폴더 빼기')
+            .onClick(async () => {
+              if (stillBlank) this.blankWatchRows = Math.max(0, this.blankWatchRows - 1);
+              current.splice(index, 1);
+              await saveFolders(current);
+              this.display();
+            })
+        );
+    });
+
     new Setting(containerEl)
-      .setName('감시 폴더')
-      .setDesc(
-        '이 폴더 바로 안에 새 파일(HWP·PDF·DOCX·이미지 등)이 들어오면 자동으로 MD 변환과 템플릿 적용까지 실행합니다. ' +
-          '파일이 다 들어올 때까지 기다렸다가 한 번에 하나씩 차례로 변환합니다. ' +
-          (usesMistral
-            ? 'Mistral 엔진은 파일을 넣는 즉시 API 요금이 발생하니 주의하세요. '
-            : '') +
-          '비워두면 사용하지 않습니다.'
-      )
-      .addText((text) => {
-        text
-          .setPlaceholder('예: inbox/ocr')
-          .setValue(this.plugin.settings.watchFolder || '')
-          .onChange(async (value) => {
-            this.plugin.settings.watchFolder = value.trim();
-            await this.plugin.saveSettings();
-          });
-        // 폴더 경로 자동완성 — 클릭/입력 시 볼트 폴더 목록 제안
-        new FolderSuggest(this.app, text.inputEl);
-      })
+      .setName('감시 폴더 더하기')
+      .setDesc('여러 폴더를 함께 감시할 수 있습니다(예: 설교 자료함, 공문함).')
       .addButton((btn) =>
-        btn.setButtonText('검증').onClick(() => {
-          const folderPath = (this.plugin.settings.watchFolder || '')
-            .trim()
-            .replace(/^\/+|\/+$/g, '');
-          if (!folderPath) {
-            new Notice('감시 폴더가 비어 있습니다 (사용 안 함)');
-            return;
-          }
-          const folder = this.app.vault.getAbstractFileByPath(folderPath);
-          if (!(folder instanceof TFolder)) {
-            new Notice(`폴더를 찾을 수 없습니다: ${folderPath}`);
-            return;
-          }
-          const convertible = folder.children.filter(
-            (child): child is TFile => child instanceof TFile && this.plugin.isConvertible(child)
-          ).length;
-          new Notice(
-            `✓ 폴더 확인: ${folderPath} — 지금 들어 있는 변환 가능 파일 ${convertible}개 ` +
-              '(이미 있던 파일은 자동 변환하지 않고, 새로 들어오는 파일만 변환합니다)',
-            8000
-          );
+        btn.setButtonText('폴더 추가').onClick(() => {
+          // 빈 칸을 하나 더 그린다 — 저장은 폴더를 적을 때 된다
+          this.blankWatchRows = (folders.length === 0 ? Math.max(1, this.blankWatchRows) : this.blankWatchRows) + 1;
+          this.display();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('하위 폴더도 감시')
+      .setDesc('켜면 감시 폴더 안의 하위 폴더에 들어오는 파일도 변환합니다. 끄면 감시 폴더 바로 안의 파일만 변환합니다.')
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.watchSubfolders ?? false).onChange(async (value) => {
+          this.plugin.settings.watchSubfolders = value;
+          await this.plugin.saveSettings();
         })
       );
 

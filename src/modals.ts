@@ -119,7 +119,13 @@ export interface BatchResultRow {
 
 // 일괄 변환 결과 — 실패한 파일과 까닭, 알릴 것을 한 창에 모아 보여 준다
 export class BatchResultModal extends Modal {
-  constructor(app: App, private summary: string, private rows: BatchResultRow[]) {
+  /** onRetry 를 주면 실패한 파일이 있을 때 「다시 시도」 단추를 보여 준다 */
+  constructor(
+    app: App,
+    private summary: string,
+    private rows: BatchResultRow[],
+    private onRetry?: () => void
+  ) {
     super(app);
   }
 
@@ -154,6 +160,16 @@ export class BatchResultModal extends Modal {
     const buttonContainer = contentEl.createEl('div', {
       attr: { class: 'modal-button-container' },
     });
+    const failed = this.rows.filter((row) => row.status === 'failed').length;
+    if (this.onRetry && failed > 0) {
+      const retry = this.onRetry;
+      buttonContainer
+        .createEl('button', { text: `실패한 ${failed}개 다시 시도` })
+        .addEventListener('click', () => {
+          this.close();
+          retry();
+        });
+    }
     buttonContainer
       .createEl('button', { text: '닫기', attr: { class: 'mod-cta' } })
       .addEventListener('click', () => this.close());

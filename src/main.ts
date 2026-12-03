@@ -126,14 +126,36 @@ export default class Marker extends Plugin {
     });
   }
 
+  /** 감시 폴더 목록(다듬은 경로, 겹침 없음) — 옛 설정(watchFolder 하나)도 함께 본다 */
+  public getWatchFolderList(): string[] {
+    const list = [...(this.settings.watchFolders ?? []), this.settings.watchFolder ?? '']
+      .map((folder) => cleanFolderPath(folder || ''))
+      .filter(Boolean);
+    return [...new Set(list)];
+  }
+
+  /** 감시 폴더 목록 바꾸기 — 첫 폴더는 옛 판과 맞추려고 watchFolder 에도 적는다 */
+  public setWatchFolderList(folders: string[]): void {
+    const list = [...new Set(folders.map((folder) => cleanFolderPath(folder || '')).filter(Boolean))];
+    this.settings.watchFolders = list;
+    this.settings.watchFolder = list[0] ?? '';
+  }
+
+  /** 이 파일이 감시 대상인가 — 감시 폴더 바로 안이거나, 「하위 폴더도 감시」를 켰으면 그 아래 어디든 */
+  private isInWatchFolder(file: TFile): boolean {
+    const parent = file.parent?.path ?? '';
+    const deep = !!this.settings.watchSubfolders;
+    return this.getWatchFolderList().some(
+      (folder) => parent === folder || (deep && parent.startsWith(folder + '/'))
+    );
+  }
+
   private handleWatchedFileCreate(file: TAbstractFile) {
-    const watchFolder = cleanFolderPath(this.settings.watchFolder || '');
-    if (!watchFolder) return;
     if (!(file instanceof TFile) || !this.isValidFile(file)) return;
     // 이 플러그인이 만든 파일(추출 이미지·함께 넣은 원본)은 무시 — 무한 루프·중복 과금 방지
     if (isSelfWrite(file.path)) return;
-    // 감시 폴더 직속 파일만 대상
-    if (file.parent?.path !== watchFolder) return;
+    // 감시 폴더의 파일만 대상
+    if (!this.isInWatchFolder(file)) return;
     if (this.watchPending.has(file.path)) return;
 
     const path = file.path;
@@ -449,7 +471,17 @@ export default class Marker extends Plugin {
       status: result.status,
       detail: result.status === 'ok' ? result.notes.join(' ') : result.error,
     }));
-    new BatchResultModal(this.app, summary, rows).open();
+    // 실패한 파일이 볼트에 그대로 있으면 그 파일들만 다시 변환할 수 있게 한다
+    const retryFiles = results
+      .filter((result) => result.status === 'failed')
+      .map((result) => result.source.vaultFile)
+      .filter((file): file is TFile => !!file && this.app.vault.getAbstractFileByPath(file.path) instanceof TFile);
+    new BatchResultModal(
+      this.app,
+      summary,
+      rows,
+      retryFiles.length > 0 ? () => void this.convertFiles(retryFiles) : undefined
+    ).open();
   }
 
   private isValidFile(file: TFile): boolean {

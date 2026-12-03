@@ -78,6 +78,8 @@
     deleteOriginal: false,
     templaterTemplate: '',
     watchFolder: '',
+    watchFolders: [],
+    watchSubfolders: false,
     extractContent: 'all',
     createAssetSubfolder: true,
     conversionEngine: 'local',
@@ -254,6 +256,8 @@
           check(G, label, problems.length === 0, problems.join(' · '));
         }
         check(G, '웹 문서 속 스크립트는 실행되지 않는다', !window.A4P_DEV_TEST_SCRIPT_RAN);
+        const retryButton = Array.from(modal.querySelectorAll('.modal-button-container button')).find((b) => b.textContent.includes('다시 시도'));
+        check(G, '실패한 파일이 있으면 「다시 시도」 단추가 나온다', !!retryButton && retryButton.style.display !== 'none', retryButton?.textContent);
         clickButton(modal.closest('.modal'), '닫기') || pressEscape();
         await nsleep(300);
         await closeModals();
@@ -267,7 +271,7 @@
       const WATCH = `${ROOT}/감시`;
       await app.vault.createFolder(WATCH);
       // 그림이 감시 폴더에 직접 떨어지는 가장 위험한 설정으로 본다
-      Object.assign(p.settings, TEST_SETTINGS, { watchFolder: WATCH, createAssetSubfolder: false });
+      Object.assign(p.settings, TEST_SETTINGS, { watchFolder: WATCH, watchFolders: [WATCH], createAssetSubfolder: false });
       const calls = [];
       const originalConvert = p.localConverter.convert.bind(p.localConverter);
       p.localConverter.convert = (a, s, source, o) => {
@@ -324,8 +328,25 @@
         );
         const slowNote = (await readNote(`${WATCH}/천천히 들어온 주보.md`)) || '';
         check(G, '복사가 중간에 멈췄던 파일도 끝내 온전히 변환된다', slowNote.includes('함께 읽습니다') && !slowNote.includes('\ufffd'), slowNote.slice(-40));
+        // (3) 감시 폴더 여러 개 + 하위 폴더
+        const SECOND = `${ROOT}/감시 둘째`;
+        await app.vault.createFolder(SECOND);
+        await app.vault.createFolder(`${SECOND}/하위`);
+        p.setWatchFolderList([WATCH, SECOND]);
+        p.settings.watchSubfolders = true;
+        const secondDir = path.join(base, SECOND);
+        fs.writeFileSync(path.join(secondDir, '둘째 폴더 글.txt'), '둘째 감시 폴더에 들어온 글\n');
+        fs.writeFileSync(path.join(secondDir, '하위', '하위 폴더 글.txt'), '하위 폴더에 들어온 글\n');
+        const both = await waitFor(() => exists(`${SECOND}/둘째 폴더 글.md`) && exists(`${SECOND}/하위/하위 폴더 글.md`) && !p.isBusy(), 90000, 500);
+        check(G, '둘째 감시 폴더와 그 하위 폴더의 파일도 변환한다', both, [`둘째:${exists(`${SECOND}/둘째 폴더 글.md`)}`, `하위:${exists(`${SECOND}/하위/하위 폴더 글.md`)}`].join(' '));
+        p.settings.watchSubfolders = false;
+        fs.writeFileSync(path.join(secondDir, '하위', '꺼진 뒤 글.txt'), '하위 폴더 감시를 끈 뒤 들어온 글\n');
+        await nsleep(9000);
+        check(G, '「하위 폴더도 감시」를 끄면 하위 폴더 파일은 변환하지 않는다', !exists(`${SECOND}/하위/꺼진 뒤 글.md`));
       } finally {
         p.localConverter.convert = originalConvert;
+        p.setWatchFolderList([]);
+        p.settings.watchSubfolders = false;
         p.settings.watchFolder = '';
         await closeModals();
         // 감시 폴더 변환이 연 노트 탭을 닫는다
@@ -378,6 +399,15 @@
       const resultText = result ? result.innerText.replace(/\n+/g, ' / ') : '';
       check(G, '실패한 파일과 까닭을 결과 창에 모은다', resultText.includes('빈 파일.pdf') && resultText.includes('빈 파일입니다'), resultText);
       check(G, '알릴 것도 결과 창에 나온다', resultText.includes('수련회 안내.html'));
+      const retry = result ? Array.from(result.closest('.modal').querySelectorAll('button')).find((b) => b.textContent.includes('다시 시도')) : null;
+      check(G, '결과 창에 「실패한 파일 다시 시도」 단추가 있다', !!retry, retry?.textContent);
+      if (retry) {
+        retry.click();
+        // 다시 시도 = 실패한 파일(빈 파일.pdf)만 다시 변환 → 또 실패 알림이 뜬다
+        const again = await waitFor(() => Array.from(document.querySelectorAll('.notice')).some((n) => n.textContent.includes('빈 파일.pdf')), 15000, 200);
+        check(G, '다시 시도는 실패한 파일만 다시 변환한다', again);
+        await waitFor(() => !p.isBusy(), 30000);
+      }
       await closeModals();
       check(G, '이름이 겹치면 뒤의 것에 확장자를 붙인다', exists(`${BATCH}/겹침.md`) && exists(`${BATCH}/겹침 (txt).md`));
       check(G, '원본 파일은 그대로 있다', files.every((f) => exists(f.path)));
