@@ -56,6 +56,31 @@ export class MarkerOkayCancelDialog extends Modal {
 
 export type ExistingNoteChoice = 'overwrite' | 'rename' | 'cancel';
 
+/**
+ * 「있던 노트의 속성은 그대로 두기」 체크 칸 — 덮어쓸 노트에 속성 칸이 있을 때만 그린다.
+ * 돌려주는 함수는 지금 체크 상태를 알려 준다(칸을 그리지 않았으면 늘 false).
+ */
+function addKeepPropertiesCheck(
+  containerEl: HTMLElement,
+  initial: boolean | undefined,
+  many: boolean
+): () => boolean {
+  if (initial === undefined) return () => false;
+  const label = containerEl.createEl('label', { cls: 'a4p-keep-properties' });
+  const input = label.createEl('input', { attr: { type: 'checkbox' }, cls: 'a4p-keep-properties-input' });
+  input.checked = initial;
+  label.createSpan({
+    text: many
+      ? ' 덮어쓸 때 있던 노트의 속성(맨 위 칸 — 분류·태그 등)은 그대로 두기'
+      : ' 덮어쓸 때 이 노트의 속성(맨 위 칸 — 분류·태그 등)은 그대로 두기',
+  });
+  containerEl.createEl('p', {
+    cls: 'a4p-modal-hint',
+    text: '켜면 본문만 새로 변환한 내용으로 바꾸고, 변환 후 템플릿은 다시 적용하지 않습니다.',
+  });
+  return () => input.checked;
+}
+
 // 파일 하나를 변환하는데 같은 이름의 노트가 이미 있을 때 — 덮어쓰기 / 새 이름으로 만들기 / 취소
 export class ExistingNoteDialog extends Modal {
   private submitted = false;
@@ -65,15 +90,19 @@ export class ExistingNoteDialog extends Modal {
     private notePath: string,
     /** 「새 이름으로 만들기」를 고르면 쓰게 될 이름(확장자 없음) */
     private newName: string,
-    private onSubmit: (choice: ExistingNoteChoice) => void
+    private onSubmit: (choice: ExistingNoteChoice, keepProperties: boolean) => void,
+    /** 있던 노트에 속성 칸이 있으면 「속성은 그대로 두기」의 처음 값, 없으면 undefined(칸을 그리지 않는다) */
+    private keepPropertiesDefault?: boolean
   ) {
     super(app);
   }
 
+  private keepProperties: () => boolean = () => false;
+
   private submit(choice: ExistingNoteChoice) {
     if (this.submitted) return;
     this.submitted = true;
-    this.onSubmit(choice);
+    this.onSubmit(choice, choice === 'overwrite' && this.keepProperties());
     this.close();
   }
 
@@ -87,6 +116,7 @@ export class ExistingNoteDialog extends Modal {
     list.createEl('li', {
       text: `새 이름으로 만들기 — 있던 노트는 그대로 두고 「${this.newName}」 노트를 새로 만듭니다.`,
     });
+    this.keepProperties = addKeepPropertiesCheck(contentEl, this.keepPropertiesDefault, false);
 
     const buttonContainer = contentEl.createEl('div', {
       attr: { class: 'modal-button-container' },
@@ -107,7 +137,7 @@ export class ExistingNoteDialog extends Modal {
     // 버튼 없이 닫으면(X·ESC) 취소로 처리 — 기다리던 변환이 멈춰 서지 않게
     if (!this.submitted) {
       this.submitted = true;
-      this.onSubmit('cancel');
+      this.onSubmit('cancel', false);
     }
   }
 }
@@ -117,13 +147,16 @@ export type BatchOverwriteChoice = 'overwrite' | 'rename' | 'skip' | 'cancel';
 // 일괄 변환 시 이미 존재하는 MD 파일 처리를 한 번에 확인
 export class MarkerBatchOverwriteDialog extends Modal {
   collisionCount: number;
-  onSubmit: (choice: BatchOverwriteChoice) => void;
+  onSubmit: (choice: BatchOverwriteChoice, keepProperties: boolean) => void;
   private submitted = false;
+  private keepProperties: () => boolean = () => false;
 
   constructor(
     app: App,
     collisionCount: number,
-    onSubmit: (choice: BatchOverwriteChoice) => void
+    onSubmit: (choice: BatchOverwriteChoice, keepProperties: boolean) => void,
+    /** 덮어쓸 노트 가운데 속성 칸이 있는 것이 있으면 「속성은 그대로 두기」의 처음 값, 없으면 undefined */
+    private keepPropertiesDefault?: boolean
   ) {
     super(app);
     this.collisionCount = collisionCount;
@@ -133,7 +166,7 @@ export class MarkerBatchOverwriteDialog extends Modal {
   private submit(choice: BatchOverwriteChoice) {
     if (this.submitted) return;
     this.submitted = true;
-    this.onSubmit(choice);
+    this.onSubmit(choice, choice === 'overwrite' && this.keepProperties());
     this.close();
   }
 
@@ -147,6 +180,7 @@ export class MarkerBatchOverwriteDialog extends Modal {
       cls: 'a4p-modal-hint',
       text: '「새 이름으로 만들기」는 있던 노트를 그대로 두고 「이름 2」처럼 번호를 붙인 노트를 새로 만듭니다.',
     });
+    this.keepProperties = addKeepPropertiesCheck(contentEl, this.keepPropertiesDefault, true);
 
     const buttonContainer = contentEl.createEl('div', {
       attr: { class: 'modal-button-container' },
@@ -171,7 +205,7 @@ export class MarkerBatchOverwriteDialog extends Modal {
     // 버튼 없이 닫으면(X·ESC) 취소로 처리
     if (!this.submitted) {
       this.submitted = true;
-      this.onSubmit('cancel');
+      this.onSubmit('cancel', false);
     }
   }
 }

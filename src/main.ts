@@ -25,8 +25,14 @@ import {
   LocalConverter,
 } from './local/localConverter';
 import { ImportModal } from './importModal';
+import { hasImageAtCursor, insertTextOfImageAtCursor, pasteClipboardImageText } from './imageText';
 import { isSelfWrite } from './utils/selfWrites';
-import { noteExists, renameCollidingSources } from './utils/fileUtils';
+import {
+  applyKeepProperties,
+  existingNoteHasProperties,
+  noteExists,
+  renameCollidingSources,
+} from './utils/fileUtils';
 import { cleanFolderPath } from './utils/names';
 import { PageRange, parsePageRange } from './utils/pageRange';
 import { sleep, yieldToUi } from './utils/yield';
@@ -278,6 +284,19 @@ export default class Marker extends Plugin {
       })
     );
 
+    // 편집 화면 우클릭 — 커서가 놓인 줄에 그림이 있으면 그 그림의 글자를 읽어 아래에 넣는 메뉴
+    this.registerEvent(
+      this.app.workspace.on('editor-menu', (menu: Menu, editor, info) => {
+        if (!hasImageAtCursor(editor)) return;
+        menu.addItem((item) => {
+          item.setIcon('scan-text');
+          item.setTitle('이 그림의 글자를 읽어 아래에 넣기');
+          item.setSection('action');
+          item.onClick(() => void insertTextOfImageAtCursor(this.app, this.settings, editor, info));
+        });
+      })
+    );
+
     // Register "Convert to MD" menu item for multiple selected files
     this.registerEvent(
       this.app.workspace.on('files-menu', (menu: Menu, files: TAbstractFile[]) => {
@@ -393,10 +412,27 @@ export default class Marker extends Plugin {
     const presetResults: BatchItemResult[] = [];
 
     if (collisions.size > 0) {
+      const hasProperties = await Promise.all(
+        [...collisions].map((source) => existingNoteHasProperties(this.app, source))
+      );
+      const anyProperties = hasProperties.some(Boolean);
+      let keepProperties = false;
       const choice = await new Promise<BatchOverwriteChoice>((resolve) =>
-        new MarkerBatchOverwriteDialog(this.app, collisions.size, resolve).open()
+        new MarkerBatchOverwriteDialog(
+          this.app,
+          collisions.size,
+          (picked, keep) => {
+            keepProperties = keep;
+            resolve(picked);
+          },
+          anyProperties ? this.settings.keepPropertiesOnOverwrite ?? true : undefined
+        ).open()
       );
       if (choice === 'cancel') return;
+      if (choice === 'overwrite' && anyProperties) {
+        await applyKeepProperties(this.app, [...collisions], keepProperties, this.settings);
+        await this.saveSettings();
+      }
       // 새 이름으로 — 있던 노트는 그대로 두고 「이름 2」처럼 번호를 붙여 만든다
       if (choice === 'rename') renameCollidingSources(this.app, sources);
       if (choice === 'skip') {
@@ -669,6 +705,7 @@ export default class Marker extends Plugin {
     options?: ConvertOptions
   ): Promise<boolean> {
     const converter = this.getConverterFor(source);
+    const keepBefore = this.settings.keepPropertiesOnOverwrite;
     try {
       return await converter.convert(this.app, this.settings, source, options);
     } catch (error) {
@@ -677,6 +714,11 @@ export default class Marker extends Plugin {
       if (options?.report && !options.report.error) options.report.error = message;
       if (!options?.quiet) new Notice(`변환 실패: ${source.name} — ${message}`, 8000);
       return false;
+    } finally {
+      // 확인 창에서 「속성은 그대로 두기」를 바꿔 골랐으면 다음에도 그 값이 처음 값이 되게 적어 둔다
+      if (this.settings.keepPropertiesOnOverwrite !== keepBefore) {
+        void this.saveSettings().catch(() => undefined);
+      }
     }
   }
 
@@ -713,15 +755,34 @@ export default class Marker extends Plugin {
       callback: () => this.openImportModal(),
     });
 
+    // 그림의 글자를 읽어 지금 노트에 바로 넣기 (새 노트·그림 파일을 만들지 않는다)
+    this.addCommand({
+      id: 'paste-clipboard-image-text',
+      name: '클립보드 그림의 글자를 읽어 붙여넣기',
+      editorCallback: (editor, info) => void pasteClipboardImageText(this.settings, editor, info),
+    });
+    this.addCommand({
+      id: 'insert-image-text-at-cursor',
+      name: '이 줄의 그림에서 글자를 읽어 아래에 넣기',
+      editorCheckCallback: (checking, editor, info) => {
+        if (!hasImageAtCursor(editor)) return false;
+        if (checking) return true;
+        void insertTextOfImageAtCursor(this.app, this.settings, editor, info);
+      },
+    });
+
     // 이미 존재하는 노트에도 성경 구절 wikilink 변환을 적용할 수 있는 명령
     this.addCommand({
       id: 'convert-bible-links-in-note',
       name: '현재 노트의 성경 구절을 wikilink로 변환',
       editorCallback: (editor) => {
-        const before = editor.getValue();
-        const after = convertBibleReferences(before);
+        // 글을 골라 두었으면 고른 부분만, 아니면 노트 전체를 바꾼다
+        const onlySelection = editor.somethingSelected();
+        const before = onlySelection ? editor.getSelection() : editor.getValue();
+        // 노트 전체일 때만 맨 위 속성 칸을 그대로 둔다
+        const after = convertBibleReferences(before, { frontmatter: !onlySelection });
         if (before === after) {
-          new Notice('변환할 성경 구절이 없습니다');
+          new Notice(onlySelection ? '고른 부분에 변환할 성경 구절이 없습니다' : '변환할 성경 구절이 없습니다');
           return;
         }
         const added =
@@ -731,11 +792,20 @@ export default class Marker extends Plugin {
         const unwrapped =
           (before.match(/<u>/g)?.length ?? 0) -
           (after.match(/<u>/g)?.length ?? 0);
-        editor.setValue(after);
+        if (onlySelection) {
+          editor.replaceSelection(after);
+        } else {
+          // 전체를 바꿔도 보던 자리(커서·스크롤)는 그대로 둔다
+          const cursor = editor.getCursor();
+          const scroll = editor.getScrollInfo();
+          editor.setValue(after);
+          editor.setCursor({ line: Math.min(cursor.line, editor.lastLine()), ch: 0 });
+          editor.scrollTo(scroll.left, scroll.top);
+        }
         const parts: string[] = [];
         if (added > 0) parts.push(`성경 구절 wikilink ${added}개 변환`);
         if (unwrapped > 0) parts.push(`링크를 감싼 밑줄 ${unwrapped}곳 정리`);
-        new Notice(`${parts.join(' · ') || '정리'} 완료`);
+        new Notice(`${onlySelection ? '고른 부분 — ' : ''}${parts.join(' · ') || '정리'} 완료`);
       },
     });
   }

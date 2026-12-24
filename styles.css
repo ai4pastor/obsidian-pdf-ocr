@@ -207,3 +207,25 @@
   color: var(--text-error);
   font-size: 0.9em;
 }
+
+/* 같은 이름 노트 확인 창 — 「있던 노트의 속성은 그대로 두기」 */
+.a4p-keep-properties {
+  display: flex;
+  align-items: center;
+  gap: 0.4em;
+  margin-top: 0.8em;
+  cursor: pointer;
+}
+.a4p-keep-properties + .a4p-modal-hint {
+  margin-top: 0.2em;
+  margin-left: 1.6em;
+}
+
+/* 가져오기 창 — 합칠 사진 차례 바꾸기(▲▼) */
+.a4p-import-item-move {
+  flex: 0 0 auto;
+  padding: 0 0.45em;
+  height: 1.8em;
+  font-size: 0.8em;
+  line-height: 1;
+}

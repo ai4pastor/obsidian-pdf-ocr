@@ -1,6 +1,6 @@
 {
 	"name": "obsidian-pdf-ocr",
-	"version": "0.11.0",
+	"version": "0.12.0",
 	"description": "HWP·PDF·DOCX·PPTX 등을 컴퓨터 안에서(무료·오프라인) 마크다운으로 변환 — kordoc 엔진 + 내장 OCR, 선택 시 Mistral OCR",
 	"main": "main.js",
 	"scripts": {
@@ -8,7 +8,8 @@
 		"dev": "npm run gen-assets && node esbuild.config.mjs",
 		"build": "npm run gen-assets && tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
 		"version": "node version-bump.mjs",
-		"dev-test": "node scripts/dev-test/run.mjs"
+		"dev-test": "node scripts/dev-test/run.mjs",
+		"test:unit": "node scripts/unit-test.mjs"
 	},
 	"keywords": [],
 	"author": "abadcsh",

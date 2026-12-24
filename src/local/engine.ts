@@ -33,8 +33,8 @@ const LEGACY_OLE_EXTENSIONS = ['doc', 'dot', 'ppt', 'pps', 'pot'];
 const ENCRYPTED_MESSAGE =
   '암호가 걸린 문서입니다. 원래 프로그램에서 암호를 풀고 다시 저장한 뒤 변환해 주세요.';
 
-/** OCR 을 한 번에 몇 쪽씩 묶어 돌릴지 — 진행 표시를 위해 나눈다 */
-const OCR_CHUNK = 4;
+/** OCR 을 한 번에 몇 쪽씩 묶어 돌릴지 — 진행 표시를 위해 나눈다(맥은 한 묶음을 프로세스 넷에 나눠 함께 읽는다) */
+const OCR_CHUNK = 8;
 /** 노트에 넣는 스캔 쪽 그림의 긴 변(픽셀) */
 const PAGE_IMAGE_LONG_SIDE = 1800;
 /** 그림 파일을 변환할 때 노트에 함께 넣는 원본 그림 이름 */
@@ -52,6 +52,11 @@ export interface LocalConvertOptions {
   onStatus?: (message: string) => void;
   /** PDF 일부 쪽만 변환할 때 — 쪽 번호(1부터, 작은 것부터). PDF 가 아니면 쓰지 않는다 */
   pages?: number[];
+  /**
+   * PDF 쪽이 바뀌는 자리에 적을 쪽 표시(한 줄)를 만드는 함수 — 주면 쪽마다 그 줄을 앞에 넣는다.
+   * (설정 「PDF 쪽 번호 표시」를 켰을 때 localConverter 가 넘긴다. PDF 가 아니면 쓰지 않는다)
+   */
+  pageMarker?: (page: number) => string;
 }
 
 /** 한 노트로 합칠 사진·그림 한 장 */
@@ -299,6 +304,13 @@ async function convertDocument(
     }
   }
 
+  // 쪽 번호 표시 — 쪽마다 나눈 글 앞에 표시 줄을 넣는다(쪽 정보가 없는 PDF 는 그대로 두고 알린다)
+  if (options.pageMarker && result.fileType === 'pdf' && markdown.trim()) {
+    const marked = withPageMarkers(result, markdown, ocrPages, pageFilter, options.pageMarker);
+    if (marked) markdown = marked;
+    else notes.push('이 PDF는 쪽 경계를 알 수 없어 쪽 번호를 넣지 못했습니다.');
+  }
+
   if (!markdown.trim()) {
     // 글도 그림도 없으면 빈 노트를 만들지 않고 까닭을 알린다
     return {
@@ -367,26 +379,37 @@ async function ocrPdfPages(
         (p) => p >= 1 && p <= renderer.pageCount
       );
       const digits = Math.max(3, String(renderer.pageCount).length);
-      for (let i = 0; i < targets.length; i += OCR_CHUNK) {
-        const chunk = targets.slice(i, i + OCR_CHUNK);
-        status(`스캔 쪽 글자 인식 중… (${i + chunk.length}/${targets.length}쪽)`);
-        const rendered: { png: Uint8Array; jpeg?: Uint8Array }[] = [];
-        for (const page of chunk) {
-          rendered.push(
-            await renderer.renderPage(page, maxSide, withPageImages ? PAGE_IMAGE_LONG_SIDE : undefined)
-          );
-        }
-        const recognized = await recognizePngs(rendered.map((r) => r.png));
-        chunk.forEach((page, idx) => {
-          const jpeg = rendered[idx].jpeg;
-          out.set(page, {
-            markdown: linesToMarkdown(recognized[idx]?.lines ?? []),
-            image: jpeg
-              ? { filename: `page_${String(page).padStart(digits, '0')}.jpg`, data: jpeg }
-              : undefined,
+      const chunks: number[][] = [];
+      for (let i = 0; i < targets.length; i += OCR_CHUNK) chunks.push(targets.slice(i, i + OCR_CHUNK));
+      let done = 0;
+      await overlapped(
+        chunks,
+        // 쪽 그리기(이 창에서) — 앞 묶음의 글자 인식(바깥 프로그램)이 도는 동안 다음 묶음을 그려 둔다
+        async (chunk, index) => {
+          if (index === 0) status(`스캔 쪽을 읽을 준비를 하는 중… (모두 ${targets.length}쪽)`);
+          const rendered: { png: Uint8Array; jpeg?: Uint8Array }[] = [];
+          for (const page of chunk) {
+            rendered.push(
+              await renderer.renderPage(page, maxSide, withPageImages ? PAGE_IMAGE_LONG_SIDE : undefined)
+            );
+          }
+          return rendered;
+        },
+        async (rendered, chunk) => {
+          status(`스캔 쪽 글자 인식 중… (${done + chunk.length}/${targets.length}쪽)`);
+          const recognized = await recognizePngs(rendered.map((r) => r.png));
+          chunk.forEach((page, idx) => {
+            const jpeg = rendered[idx].jpeg;
+            out.set(page, {
+              markdown: linesToMarkdown(recognized[idx]?.lines ?? []),
+              image: jpeg
+                ? { filename: `page_${String(page).padStart(digits, '0')}.jpg`, data: jpeg }
+                : undefined,
+            });
           });
-        });
-      }
+          done += chunk.length;
+        }
+      );
     } finally {
       await renderer.destroy();
     }
@@ -424,6 +447,40 @@ function mergeOcrPages(
   }
   // 쪽 정보가 없으면 OCR 결과를 끝에 붙인다
   return [result.markdown ?? '', ...ocrInOrder()].filter((md) => md.trim()).join('\n\n');
+}
+
+/** 마크다운 속 그림 링크의 파일 이름들 */
+function imageTargets(markdown: string): string[] {
+  return [...markdown.matchAll(/!\[[^\]\n]*\]\(([^)\s]+)\)/g)].map((match) => match[1]);
+}
+
+/**
+ * 쪽마다 「쪽 표시 줄 + 그 쪽의 글」로 다시 엮는다. 쪽 정보가 없으면 null.
+ * 쪽에 속하지 않고 문서 끝에 모여 있던 그림(kordoc 은 PDF 속 그림을 끝에 모은다)은 그대로 끝에 붙인다.
+ */
+function withPageMarkers(
+  result: ParseSuccess,
+  markdown: string,
+  ocrPages: Map<number, OcrPageResult>,
+  picked: number[] | undefined,
+  marker: (page: number) => string
+): string | null {
+  const byPage = new Map((result.pages ?? []).map((page) => [page.pageNumber, page.markdown]));
+  const ocr = new Map([...ocrPages.entries()].map(([n, page]) => [n, ocrPageMarkdown(page)]));
+  const numbers = [...new Set([...byPage.keys(), ...ocr.keys()])]
+    .filter((n) => !picked || picked.includes(n))
+    .sort((a, b) => a - b);
+  const sections = numbers
+    .map((n) => ({ n, body: (ocr.has(n) ? ocr.get(n) ?? '' : byPage.get(n) ?? '').trim() }))
+    .filter((section) => section.body);
+  if (sections.length === 0) return null;
+  let out = sections.map((section) => `${marker(section.n)}\n\n${section.body}`).join('\n\n');
+  const kept = new Set(imageTargets(out));
+  const leftover = imageTargets(markdown).filter((name) => !kept.has(name));
+  if (leftover.length > 0) {
+    out += '\n\n' + [...new Set(leftover)].map((name) => `![${name}](${name})`).join('\n\n');
+  }
+  return out;
 }
 
 // ── 그림 파일(png·jpg) ───────────────────────────────────────────
@@ -525,6 +582,25 @@ async function convertImage(
   };
 }
 
+/**
+ * 그림 한 장의 글자만 읽어 돌려준다(노트·그림 파일은 만들지 않는다) — 「클립보드 그림의 글자 읽기」·「이 줄의 그림 글자 읽기」 명령용.
+ * 글자를 못 찾으면 text 가 빈 글이다.
+ */
+export async function recognizeImageText(
+  bytes: ArrayBuffer,
+  extension: string,
+  onStatus?: (message: string) => void
+): Promise<{ ok: true; text: string; engine: string } | { ok: false; error: string }> {
+  if (bytes.byteLength === 0) return { ok: false, error: '빈 그림입니다.' };
+  const support = await getOcrSupport();
+  if (!support.ok) return { ok: false, error: support.message };
+  const prepared = await prepareImage(bytes, extension, sniff(bytes), support.maxSide, false, onStatus);
+  if ('error' in prepared) return { ok: false, error: prepared.error };
+  onStatus?.('그림에서 글자를 읽는 중…');
+  const [page] = await recognizePngs([prepared.png]);
+  return { ok: true, text: linesToMarkdown(page?.lines ?? []), engine: support.label };
+}
+
 /** 알림에 넣을 이름 목록 — 많으면 앞의 몇 개만 */
 function nameList(names: string[], limit = 5): string {
   const shown = names.slice(0, limit).join(', ');
@@ -558,52 +634,63 @@ export async function convertImageSet(
   let firstError = '';
   let withText = 0;
 
+  type Prepared = { png: Uint8Array; jpeg?: Uint8Array } | null;
+  const chunks: { start: number; parts: ImageSetPart[] }[] = [];
   for (let start = 0; start < parts.length; start += OCR_CHUNK) {
-    const chunk = parts.slice(start, start + OCR_CHUNK);
-    status(`사진에서 글자를 읽는 중… (${start + chunk.length}/${parts.length}장)`);
-    const prepared: ({ png: Uint8Array; jpeg?: Uint8Array } | null)[] = [];
-    for (const part of chunk) {
-      let ready: { png: Uint8Array; jpeg?: Uint8Array } | { error: string };
-      try {
-        const bytes = await part.read();
-        ready =
-          bytes.byteLength === 0
-            ? { error: '빈 파일입니다.' }
-            : await prepareImage(bytes, part.extension, sniff(bytes), support.maxSide, withImage);
-      } catch (error) {
-        console.error(`[A4P 문서 변환] ${part.name} 읽기 실패:`, error);
-        ready = { error: IMAGE_OPEN_ERROR };
-      }
-      if ('error' in ready) {
-        unreadable.push(part.name);
-        firstError = firstError || ready.error;
-        prepared.push(null);
-      } else {
-        prepared.push(ready);
-      }
-    }
-    const usable = prepared.filter((item): item is { png: Uint8Array; jpeg?: Uint8Array } => !!item);
-    const recognized = usable.length > 0 ? await recognizePngs(usable.map((item) => item.png)) : [];
-    let cursor = 0;
-    chunk.forEach((part, index) => {
-      const item = prepared[index];
-      if (!item) return;
-      const text = linesToMarkdown(recognized[cursor++]?.lines ?? []);
-      const pieces: string[] = [];
-      if (item.jpeg) {
-        const filename = `photo_${String(start + index + 1).padStart(digits, '0')}.jpg`;
-        images[filename] = item.jpeg;
-        pieces.push(`![${filename}](${filename})`);
-      }
-      if (text.trim()) {
-        pieces.push(text);
-        withText++;
-      } else {
-        noText.push(part.name);
-      }
-      if (pieces.length > 0) sections.push(pieces.join('\n\n'));
-    });
+    chunks.push({ start, parts: parts.slice(start, start + OCR_CHUNK) });
   }
+  await overlapped(
+    chunks,
+    // 사진 열기·크기 맞추기 — 앞 묶음의 글자 인식이 도는 동안 다음 묶음을 준비한다
+    async (chunk) => {
+      const prepared: Prepared[] = [];
+      for (const part of chunk.parts) {
+        let ready: { png: Uint8Array; jpeg?: Uint8Array } | { error: string };
+        try {
+          const bytes = await part.read();
+          ready =
+            bytes.byteLength === 0
+              ? { error: '빈 파일입니다.' }
+              : await prepareImage(bytes, part.extension, sniff(bytes), support.maxSide, withImage);
+        } catch (error) {
+          console.error(`[A4P 문서 변환] ${part.name} 읽기 실패:`, error);
+          ready = { error: IMAGE_OPEN_ERROR };
+        }
+        if ('error' in ready) {
+          unreadable.push(part.name);
+          firstError = firstError || ready.error;
+          prepared.push(null);
+        } else {
+          prepared.push(ready);
+        }
+      }
+      return prepared;
+    },
+    async (prepared, chunk) => {
+      status(`사진에서 글자를 읽는 중… (${chunk.start + chunk.parts.length}/${parts.length}장)`);
+      const usable = prepared.filter((item): item is { png: Uint8Array; jpeg?: Uint8Array } => !!item);
+      const recognized = usable.length > 0 ? await recognizePngs(usable.map((item) => item.png)) : [];
+      let cursor = 0;
+      chunk.parts.forEach((part, index) => {
+        const item = prepared[index];
+        if (!item) return;
+        const text = linesToMarkdown(recognized[cursor++]?.lines ?? []);
+        const pieces: string[] = [];
+        if (item.jpeg) {
+          const filename = `photo_${String(chunk.start + index + 1).padStart(digits, '0')}.jpg`;
+          images[filename] = item.jpeg;
+          pieces.push(`![${filename}](${filename})`);
+        }
+        if (text.trim()) {
+          pieces.push(text);
+          withText++;
+        } else {
+          noText.push(part.name);
+        }
+        if (pieces.length > 0) sections.push(pieces.join('\n\n'));
+      });
+    }
+  );
 
   if (unreadable.length === parts.length) {
     return { success: false, error: firstError || IMAGE_OPEN_ERROR, notes: [] };
@@ -636,6 +723,33 @@ export async function convertImageSet(
 }
 
 // ── 도우미 ─────────────────────────────────────────────────────
+
+/**
+ * 묶음마다 「준비(prepare) → 처리(process)」를 하되, 한 묶음을 처리하는 동안 다음 묶음을 미리 준비한다.
+ * 글자 인식은 바깥 프로그램(맥 Vision·윈도우 OCR)이 하므로 그동안 이 창은 다음 쪽을 그릴 수 있다 — 스캔본이 그만큼 빨리 끝난다.
+ * 처리는 늘 한 번에 하나, 차례대로다(결과 순서·진행 표시가 뒤섞이지 않는다). 메모리에는 많아야 두 묶음만 올라간다.
+ */
+async function overlapped<T, P>(
+  chunks: T[],
+  prepare: (chunk: T, index: number) => Promise<P>,
+  process: (prepared: P, chunk: T, index: number) => Promise<void>
+): Promise<void> {
+  let running: Promise<void> | null = null;
+  try {
+    for (let index = 0; index < chunks.length; index++) {
+      const prepared = await prepare(chunks[index], index);
+      if (running) await running;
+      running = process(prepared, chunks[index], index);
+      // 다음 묶음을 준비하는 사이에 실패해도 「처리되지 않은 오류」로 새지 않게 — 실제 오류는 위·아래의 await 가 받는다
+      running.catch(() => undefined);
+    }
+    if (running) await running;
+  } catch (error) {
+    // 준비가 실패했으면 돌고 있던 처리가 끝나기를 기다렸다가(임시 파일 정리) 오류를 넘긴다
+    if (running) await running.catch(() => undefined);
+    throw error;
+  }
+}
 
 function range(from: number, to: number): number[] {
   const out: number[] = [];

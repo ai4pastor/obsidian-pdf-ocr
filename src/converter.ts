@@ -37,6 +37,13 @@ export interface ConversionSource {
    * 이때 name 은 묶음을 부르는 이름, extension 은 첫 장의 확장자, size 는 모두 더한 크기다.
    */
   parts?: SourcePart[];
+  /**
+   * 같은 이름의 노트를 덮어쓸 때 그 노트의 속성 칸(맨 위 --- … ---)은 그대로 두고 본문만 바꾼다
+   * (확인 창에서 「있던 노트의 속성은 그대로 두기」를 골랐을 때).
+   */
+  keepProperties?: boolean;
+  /** 실제로 속성 칸을 살려 두었다 — 노트를 쓴 뒤에 켜진다. 켜지면 템플릿을 다시 적용하지 않는다(속성 칸이 둘이 된다) */
+  keptProperties?: boolean;
 }
 
 /** 한 노트로 합치는 사진·그림 한 장 */
@@ -265,7 +272,10 @@ export abstract class BaseConverter implements Converter {
     // 템플릿이 노트를 옮기거나 이름을 바꿀 수 있으므로(tp.file.move·rename) 노트를 먼저 잡아 둔다
     const note = app.vault.getAbstractFileByPath(targetMdPath(source));
 
-    if (settings.templaterTemplate) {
+    if (settings.templaterTemplate && source.keptProperties) {
+      // 있던 속성을 살려 덮어쓴 노트 — 템플릿을 또 적용하면 속성 칸이 둘이 되어 깨진다
+      options?.report?.notes.push('있던 노트의 속성을 그대로 두어 템플릿은 다시 적용하지 않았습니다.');
+    } else if (settings.templaterTemplate) {
       await applyTemplaterTemplate(
         app,
         settings.templaterTemplate,

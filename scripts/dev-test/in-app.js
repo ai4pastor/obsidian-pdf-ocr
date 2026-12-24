@@ -93,6 +93,15 @@
     if (!p) throw new Error('플러그인이 켜져 있지 않습니다');
     const manifest = JSON.parse(fs.readFileSync(path.join(samples, 'manifest.json'), 'utf8'));
     Object.assign(p.settings, TEST_SETTINGS);
+    // Linter 플러그인이 켜져 있으면 시험 동안 「저장할 때·파일을 떠날 때 고치기」를 끈다(메모리에서만, 끝나면 되돌린다).
+    // Linter 는 파일을 읽고 한참 뒤에 통째로 다시 쓰기 때문에, 시험처럼 같은 노트를 1초 안에 거듭 바꾸면 방금 변환한 내용을 옛 내용으로 덮어쓴다
+    const linter = app.plugins.plugins['obsidian-linter'];
+    if (linter?.settings) {
+      R.linterSaved = { lintOnSave: linter.settings.lintOnSave, lintOnFileChange: linter.settings.lintOnFileChange };
+      linter.settings.lintOnSave = false;
+      linter.settings.lintOnFileChange = false;
+      log('Linter 의 자동 고치기를 시험 동안 껐습니다(끝나면 되돌림)');
+    }
     // 설정 창이 열려 있으면 닫는다 — 새 옵시디언은 설정을 따로 뜨는 창으로 열고,
     // 그 창에 초점이 있으면 플러그인의 창(모달)이 그쪽에 떠서 시험이 찾지 못한다
     try {
@@ -376,17 +385,20 @@
         files.push(await app.vault.createBinary(`${BATCH}/${name}`, bytesOf(path.join(samples, name))));
       }
       // (1) 첫 파일(글자 인식, 몇 초 걸림) 도중에 「남은 파일 취소」
-      const first = p.convertFiles(files);
+      // 진행 알림이 「(1/…」로 바뀌는 바로 그때 누른다 — 타이머로 살피면 첫 파일이 빨리 끝날 때(0.12.0부터 글자 인식이 빨라짐) 놓친다
       let cancelled = false;
-      await waitFor(() => {
+      const cancelWatcher = new MutationObserver(() => {
+        if (cancelled) return;
         const button = document.querySelector('.notice .a4p-notice-cancel');
         // 첫 파일 변환이 시작된 뒤에 누른다(준비 중에 누르면 하나도 변환하지 않는 것이 맞다)
-        if (!button || !button.closest('.notice').textContent.includes('(1/')) return false;
-        button.click();
+        if (!button || !button.closest('.notice').textContent.includes('(1/')) return;
         cancelled = true;
-        return true;
-      }, 15000, 40);
+        button.click();
+      });
+      cancelWatcher.observe(document.body, { childList: true, subtree: true, characterData: true });
+      const first = p.convertFiles(files);
       await first;
+      cancelWatcher.disconnect();
       await nsleep(400);
       const made = app.vault
         .getAbstractFileByPath(BATCH)
@@ -531,6 +543,21 @@
       const button = Array.from(document.querySelectorAll('.modal button')).find((b) => b.textContent.trim() === label);
       if (button) button.click();
       return !!button;
+    };
+    /** 새 탭 — 탭 묶음이 하나도 없으면(윈도우 시험 볼트에서 마지막 탭을 닫은 뒤) 새로 만든다 */
+    const newTab = () => {
+      try {
+        return app.workspace.getLeaf('tab');
+      } catch (e) {
+        return app.workspace.getLeaf(true);
+      }
+    };
+    /** 탭 닫기 — 마지막 남은 탭이면 닫지 않고 비운다(탭 묶음이 사라지지 않게) */
+    const closeLeaf = async (leaf) => {
+      let count = 0;
+      app.workspace.iterateRootLeaves(() => count++);
+      if (count <= 1) await leaf.setViewState({ type: 'empty' });
+      else leaf.detach();
     };
     const closeTestTabs = () =>
       app.workspace.getLeavesOfType('markdown').forEach((leaf) => {
@@ -914,6 +941,48 @@
         check(G, '원본 삭제를 켜 두어도 원본 그림은 그대로 둔다', picked.every((file) => exists(file.path)));
         const one = await p.convertImageSet(picked.slice(0, 1));
         check(G, '한 장만 고르면 합치지 않고 알린다', !one && hasNotice('2장 이상'));
+
+        // 가져오기 창에서 합칠 차례를 ▲▼ 로 바꾸기 (0.12.0)
+        Object.assign(p.settings, TEST_SETTINGS);
+        p.openImportModal(`${DIR}/차례 바꾸기`);
+        await nsleep(400);
+        const orderModal = document.querySelector('.a4p-import-modal');
+        const orderInput = orderModal.querySelector('input[type=file]:not([webkitdirectory])');
+        const orderTransfer = new DataTransfer();
+        // 넣는 차례는 2 → 1 → 10 (목록은 합치기를 켜면 이름순 1 → 2 → 10 으로 늘어선다)
+        for (const index of [1, 3, 0]) orderTransfer.items.add(new File([photos[index].bytes], photos[index].name));
+        orderInput.files = orderTransfer.files;
+        orderInput.dispatchEvent(new Event('change'));
+        await nsleep(500);
+        const orderBox = orderModal.querySelector('.a4p-import-merge');
+        orderBox.checked = true;
+        orderBox.dispatchEvent(new Event('change'));
+        await nsleep(200);
+        const rowNames = () =>
+          Array.from(orderModal.querySelectorAll('.a4p-import-item-name')).map((el) => el.firstChild.textContent);
+        const sortedFirst = rowNames().join(' > ');
+        check(G, '합치기를 켜면 목록이 합칠 차례(이름순)로 늘어선다', sortedFirst === '합칠 사진 1.jpg > 합칠 사진 2.png > 합칠 사진 10.jpg', sortedFirst);
+        const firstRow = Array.from(orderModal.querySelectorAll('.a4p-import-item')).find((row) =>
+          row.querySelector('.a4p-import-item-name').firstChild.textContent.startsWith('합칠 사진 1.')
+        );
+        const down = Array.from(firstRow.querySelectorAll('.a4p-import-item-move')).find((button) => button.textContent === '▼');
+        down?.click();
+        await nsleep(200);
+        const moved = rowNames().join(' > ');
+        check(
+          G,
+          '▼ 를 누르면 차례가 바뀌고, 목록에 보이는 차례대로 합친다고 알린다',
+          moved === '합칠 사진 2.png > 합칠 사진 1.jpg > 합칠 사진 10.jpg' && orderBox.closest('label').textContent.includes('목록에 보이는 차례대로'),
+          `${moved} / ${orderBox.closest('label').textContent}`
+        );
+        check(G, '합친 노트 이름도 바뀐 첫 사진을 따른다', orderModal.querySelector('.a4p-import-merge-name').value === '합칠 사진 2', orderModal.querySelector('.a4p-import-merge-name').value);
+        clickButton(orderModal, '변환 시작');
+        await importFinished(orderModal, 5 * 60 * 1000);
+        const reordered = (await readNote(`${DIR}/차례 바꾸기/합칠 사진 2.md`)) || '';
+        const manual = ['기도', '찬송', '선언'].map((word) => reordered.indexOf(word));
+        check(G, '손으로 바꾼 차례(2·1·10)대로 한 노트에 잇는다', manual.every((at) => at >= 0) && manual[0] < manual[1] && manual[1] < manual[2], `위치 ${manual.join(', ')}`);
+        clickButton(orderModal.closest('.modal'), '닫기') || pressEscape();
+        await nsleep(300);
       } finally {
         await closeModals();
         closeTestTabs();
@@ -997,17 +1066,339 @@
       if (!finished) await run;
     }
 
+    // ══ 덮어쓸 때 속성 지키기 (0.12.0) ══
+    if (wants('props')) {
+      const G = '속성 지키기';
+      const DIR = `${ROOT}/속성 유지`;
+      await app.vault.createFolder(DIR);
+      Object.assign(p.settings, TEST_SETTINGS, { keepPropertiesOnOverwrite: true });
+      const PROPS = '---\nworld: 분류값\ntags:\n  - 설교\n---\n';
+      const source = await app.vault.create(`${DIR}/설교.txt`, '새로 변환한 본문\n');
+      const plainSource = await app.vault.create(`${DIR}/광고.txt`, '새 광고 본문\n');
+      /** 노트를 (다시) 만들고 속성이 색인될 때까지 기다린다 */
+      const putNote = async (name, text) => {
+        const notePath = `${DIR}/${name}.md`;
+        const existing = app.vault.getAbstractFileByPath(notePath);
+        if (existing) await app.vault.modify(existing, text);
+        else await app.vault.create(notePath, text);
+        const wantsProps = text.startsWith('---');
+        await waitFor(() => {
+          const cache = app.metadataCache.getFileCache(app.vault.getAbstractFileByPath(notePath));
+          return wantsProps ? !!cache?.frontmatter?.world : !!cache && !cache.frontmatter;
+        }, 5000, 100);
+      };
+      const keepInput = () => document.querySelector('.modal .a4p-keep-properties-input');
+      try {
+        // (1) 파일 하나 — 속성 칸이 있는 노트면 체크 칸이 보이고, 켠 채 덮어쓰면 속성이 남는다
+        await putNote('설교', PROPS + '예전 본문\n');
+        const first = p.convertFiles([source]);
+        await waitFor(() => !!document.querySelector('.a4p-existing-modal'), 6000, 100);
+        const input = keepInput();
+        check(G, '속성 칸이 있는 노트면 「속성은 그대로 두기」를 묻는다(처음 값 켜짐)', !!input && input.checked === true);
+        clickDialogButton('덮어쓰기');
+        await first;
+        await nsleep(400);
+        const kept = await splitNote(`${DIR}/설교.md`);
+        check(
+          G,
+          '켠 채 덮어쓰면 속성은 남고 본문만 바뀐다',
+          kept.yaml.includes('world: 분류값') && kept.yaml.includes('- 설교') && kept.body.includes('새로 변환한 본문') && !kept.text.includes('예전 본문'),
+          kept.text
+        );
+        check(G, '속성 칸이 하나뿐이다', (kept.text.match(/^---$/gm) || []).length === 2, kept.text);
+        closeTestTabs();
+
+        // (2) 끄고 덮어쓰면 예전처럼 노트 전체를 바꾸고, 고른 값을 기억한다
+        await putNote('설교', PROPS + '예전 본문\n');
+        const second = p.convertFiles([source]);
+        await waitFor(() => !!keepInput(), 6000, 100);
+        if (keepInput()) keepInput().checked = false;
+        clickDialogButton('덮어쓰기');
+        await second;
+        await nsleep(400);
+        const replaced = (await readNote(`${DIR}/설교.md`)) || '';
+        check(G, '끄고 덮어쓰면 노트 전체를 바꾼다', !replaced.includes('world:') && replaced.includes('새로 변환한 본문'), replaced);
+        check(G, '고른 값을 기억한다', p.settings.keepPropertiesOnOverwrite === false);
+        closeTestTabs();
+
+        // (3) 속성 칸이 없는 노트면 묻지 않는다
+        await putNote('광고', '예전 광고\n');
+        const third = p.convertFiles([plainSource]);
+        await waitFor(() => !!document.querySelector('.a4p-existing-modal'), 6000, 100);
+        check(G, '속성 칸이 없는 노트면 체크 칸을 보이지 않는다', !keepInput());
+        clickDialogButton('덮어쓰기');
+        await third;
+        await nsleep(300);
+        closeTestTabs();
+
+        // (4) 여러 파일 — 속성 칸이 있는 노트만 속성을 지키고, 메타데이터 기록은 그 칸에 합쳐 적는다
+        Object.assign(p.settings, { keepPropertiesOnOverwrite: true, writeMetadata: true });
+        await putNote('설교', PROPS + '예전 본문\n');
+        await putNote('광고', '예전 광고\n');
+        const batch = p.convertFiles([source, plainSource]);
+        await waitFor(() => !!keepInput(), 6000, 100);
+        check(G, '일괄 확인 창에도 체크 칸이 있다', !!keepInput() && keepInput().checked === true);
+        clickDialogButton('모두 덮어쓰기');
+        await batch;
+        await nsleep(500);
+        const both = await splitNote(`${DIR}/설교.md`);
+        const plain = await splitNote(`${DIR}/광고.md`);
+        check(
+          G,
+          '일괄 덮어쓰기에서도 있던 속성이 남고 원본 정보가 같은 칸에 합쳐진다',
+          both.yaml.includes('world: 분류값') && both.yaml.includes('원본 파일: 설교.txt') && both.body.includes('새로 변환한 본문') && (both.text.match(/^---$/gm) || []).length === 2,
+          both.text
+        );
+        check(G, '속성 칸이 없던 노트는 예전처럼 바뀐다', plain.body.includes('새 광고 본문') && !plain.text.includes('예전 광고'), plain.text);
+        p.settings.writeMetadata = false;
+        await closeModals();
+
+        // (5) 템플릿을 쓰는 설정이어도 속성을 지킨 노트에는 템플릿을 다시 적용하지 않는다(속성 칸이 둘이 되지 않게)
+        const templater = app.plugins.plugins['templater-obsidian'];
+        const folder = templater?.settings?.templates_folder?.trim();
+        if (!templater || !folder) {
+          log('Templater 가 없어 「속성 지키기 + 템플릿」 확인은 건너뜀');
+        } else {
+          const TPL = `${folder}/A4P 자동 시험 속성 템플릿.md`;
+          const old = app.vault.getAbstractFileByPath(TPL);
+          if (old) await app.vault.trash(old, true);
+          await app.vault.create(TPL, '---\n템플릿 속성: 새로 붙음\n---\n');
+          await nsleep(600);
+          try {
+            Object.assign(p.settings, { templaterTemplate: TPL, keepPropertiesOnOverwrite: true });
+            await putNote('설교', PROPS + '예전 본문\n');
+            const withTemplate = p.convertFiles([source]);
+            await waitFor(() => !!keepInput(), 6000, 100);
+            clickDialogButton('덮어쓰기');
+            await withTemplate;
+            await nsleep(800);
+            const note = await splitNote(`${DIR}/설교.md`);
+            check(
+              G,
+              '속성을 지킨 노트에는 템플릿을 다시 적용하지 않는다',
+              note.yaml.includes('world: 분류값') && !note.text.includes('템플릿 속성') && (note.text.match(/^---$/gm) || []).length === 2 && note.body.includes('새로 변환한 본문'),
+              note.text
+            );
+          } finally {
+            p.settings.templaterTemplate = '';
+            const template = app.vault.getAbstractFileByPath(TPL);
+            if (template) await app.vault.trash(template, true);
+          }
+        }
+      } finally {
+        await closeModals();
+        closeTestTabs();
+      }
+      check(G, '창을 닫으면 단축키 범위가 깨끗하다', keymapClean());
+    }
+
+    // ══ PDF 쪽 번호 표시 (0.12.0) ══
+    if (wants('pagemarks')) {
+      const G = 'PDF 쪽 번호 표시';
+      const DIR = `${ROOT}/쪽 표시`;
+      await app.vault.createFolder(DIR);
+      Object.assign(p.settings, TEST_SETTINGS, { pdfPageMarkers: true });
+      const textPdf = makePdf([
+        { lines: ['PAGE ONE ALPHA', 'The first page has several lines of plain text.'] },
+        { lines: ['PAGE TWO BRAVO', 'The second page has several lines of plain text.'] },
+        { lines: ['PAGE THREE CHARLIE', 'The third page has several lines of plain text.'] },
+      ]);
+      const noteText = async (name) => (await readNote(`${DIR}/${name}.md`)) || '';
+      const inOrder = (text, needles) => {
+        let from = 0;
+        for (const needle of needles) {
+          const at = text.indexOf(needle, from);
+          if (at < 0) return false;
+          from = at + needle.length;
+        }
+        return true;
+      };
+      try {
+        const file = await app.vault.createBinary(`${DIR}/강의안.pdf`, toArrayBuffer(textPdf));
+        await p.convertFiles([file]);
+        await nsleep(400);
+        const linked = await noteText('강의안');
+        const mark = (n) => `[[${DIR}/강의안.pdf#page=${n}|— ${n}쪽 —]]`;
+        check(G, '쪽마다 원본 쪽으로 가는 링크를 글 앞에 넣는다', inOrder(linked, [mark(1), 'ALPHA', mark(2), 'BRAVO', mark(3), 'CHARLIE']), linked.slice(0, 300));
+        const cache = await (async () => {
+          await waitFor(() => (app.metadataCache.getFileCache(app.vault.getAbstractFileByPath(`${DIR}/강의안.md`))?.links || []).length >= 3, 5000, 100);
+          return app.metadataCache.getFileCache(app.vault.getAbstractFileByPath(`${DIR}/강의안.md`));
+        })();
+        const resolved = (cache?.links || []).every(
+          (link) => app.metadataCache.getFirstLinkpathDest(link.link.split('#')[0], `${DIR}/강의안.md`)?.path === `${DIR}/강의안.pdf`
+        );
+        check(G, '쪽 링크가 원본 PDF로 이어진다', (cache?.links || []).length === 3 && resolved, JSON.stringify((cache?.links || []).map((l) => l.link)));
+        closeTestTabs();
+
+        // 일부 쪽만 — 고른 쪽에만 표시
+        await p.convertPdfPages(file, '2-3');
+        await nsleep(400);
+        const part = await noteText('강의안 (2-3쪽)');
+        check(G, '일부 쪽만 변환하면 고른 쪽에만 표시한다', inOrder(part, [mark(2), 'BRAVO', mark(3), 'CHARLIE']) && !part.includes('page=1'), part.slice(0, 200));
+        closeTestTabs();
+
+        // 원본을 지우는 설정이면 링크 대신 글자만
+        const second = await app.vault.createBinary(`${DIR}/지울 원본.pdf`, toArrayBuffer(textPdf));
+        p.settings.deleteOriginal = true;
+        await p.convertFiles([second]);
+        await nsleep(400);
+        p.settings.deleteOriginal = false;
+        const plain = await noteText('지울 원본');
+        check(G, '원본을 지우는 설정이면 링크 없이 쪽 번호만 적는다', inOrder(plain, ['— 1쪽 —', 'ALPHA', '— 2쪽 —', 'BRAVO']) && !plain.includes('#page='), plain.slice(0, 200));
+        closeTestTabs();
+
+        // 컴퓨터에서 가져온 PDF 도 글자만
+        const pdfFile = path.join(samples, '쪽 표시 가져오기.pdf');
+        fs.writeFileSync(pdfFile, textPdf);
+        await p.runBatch([sourceOf(pdfFile, '가져온 강의안.pdf', DIR)]);
+        await nsleep(300);
+        const imported = await noteText('가져온 강의안');
+        check(G, '컴퓨터에서 가져온 PDF는 쪽 번호만 적는다', inOrder(imported, ['— 1쪽 —', 'ALPHA', '— 3쪽 —', 'CHARLIE']) && !imported.includes('#page='), imported.slice(0, 200));
+
+        // 스캔 PDF — 쪽 표시 + 쪽 그림 + 읽은 글
+        const scanPages = [];
+        for (const lines of [
+          ['첫째 쪽 은혜의 말씀', '은혜가 넘치는 아침입니다'],
+          ['둘째 쪽 믿음의 걸음', '믿음으로 걸어가는 하루입니다'],
+        ]) {
+          const sheet = drawLines(lines);
+          scanPages.push({ jpeg: await canvasBytes(sheet, 'image/jpeg', 0.92), width: sheet.width, height: sheet.height });
+        }
+        const scan = await app.vault.createBinary(`${DIR}/스캔 책.pdf`, toArrayBuffer(makePdf(scanPages)));
+        await p.convertFiles([scan]);
+        await nsleep(400);
+        const scanned = await noteText('스캔 책');
+        const scanMark = (n) => `[[${DIR}/스캔 책.pdf#page=${n}|— ${n}쪽 —]]`;
+        const scanLinks = await brokenImageLinks(`${DIR}/스캔 책.md`);
+        check(
+          G,
+          '스캔 PDF도 쪽 표시 · 쪽 그림 · 읽은 글 차례로 넣는다',
+          inOrder(scanned, [scanMark(1), 'page_001.jpg', '은혜', scanMark(2), 'page_002.jpg', '믿음']) && scanLinks.broken.length === 0,
+          scanned.slice(0, 300)
+        );
+        closeTestTabs();
+
+        // 끄면 쪽 표시가 없다
+        p.settings.pdfPageMarkers = false;
+        const third = await app.vault.createBinary(`${DIR}/표시 없음.pdf`, toArrayBuffer(textPdf));
+        await p.convertFiles([third]);
+        await nsleep(400);
+        const off = await noteText('표시 없음');
+        check(G, '설정을 끄면 쪽 표시를 넣지 않는다', off.includes('ALPHA') && !off.includes('쪽 —'), off.slice(0, 160));
+      } finally {
+        p.settings.pdfPageMarkers = false;
+        p.settings.deleteOriginal = false;
+        await closeModals();
+        closeTestTabs();
+      }
+    }
+
+    // ══ 그림의 글자를 노트에 바로 넣기 (0.12.0) ══
+    if (wants('imagetext')) {
+      const G = '그림 글자 읽기';
+      const DIR = `${ROOT}/그림 글자`;
+      await app.vault.createFolder(DIR);
+      await app.vault.createFolder(`${DIR}/그림 모음`);
+      Object.assign(p.settings, TEST_SETTINGS);
+      // 윈도우 내장 OCR 은 「사」를 「지」로 읽기도 해(사랑 → 지랑) 두 엔진이 모두 바로 읽는 낱말을 쓴다
+      const sheet = drawLines(['요한복음 3:16 말씀', '하나님이 세상을 구원하셨다']);
+      const png = await canvasBytes(sheet, 'image/png');
+      await app.vault.createBinary(`${DIR}/말씀 카드.png`, png.buffer.slice(0));
+      await app.vault.createBinary(`${DIR}/그림 모음/둘째 카드.png`, png.buffer.slice(0));
+      const note = await app.vault.create(
+        `${DIR}/묵상.md`,
+        ['첫 줄입니다', '![[말씀 카드.png|300]]', '가운데 줄', `![둘째](${encodeURI('그림 모음/둘째 카드.png')})`, '마지막 줄', ''].join('\n')
+      );
+      const leaf = newTab();
+      const commandId = (name) => `${PLUGIN_ID}:${name}`;
+      try {
+        await leaf.openFile(note, { state: { mode: 'source' } });
+        app.workspace.setActiveLeaf(leaf, { focus: true });
+        await nsleep(400);
+        const editor = leaf.view.editor;
+        const lineOf = (needle) => editor.getValue().split('\n').findIndex((line) => line.includes(needle));
+
+        // (1) 그림이 없는 줄에서는 명령이 나오지 않는다
+        editor.setCursor({ line: 0, ch: 0 });
+        const command = app.commands.commands[commandId('insert-image-text-at-cursor')];
+        check(G, '그림 없는 줄에서는 「이 줄의 그림」 명령이 꺼져 있다', !!command && command.editorCheckCallback(true, editor, leaf.view) === false);
+
+        // (2) 위키 꼴 그림 — 읽은 글을 그림 아래에 넣는다
+        editor.setCursor({ line: lineOf('말씀 카드.png'), ch: 3 });
+        check(G, '그림 있는 줄에서는 명령이 켜진다', command.editorCheckCallback(true, editor, leaf.view) === true);
+        command.editorCheckCallback(false, editor, leaf.view);
+        await waitFor(() => editor.getValue().includes('구원'), 60000, 300);
+        const afterFirst = editor.getValue();
+        check(
+          G,
+          '그림에서 읽은 글을 그 그림 아래에 넣는다',
+          afterFirst.indexOf('말씀 카드.png') < afterFirst.indexOf('구원') && afterFirst.indexOf('구원') < afterFirst.indexOf('가운데 줄'),
+          afterFirst
+        );
+        check(G, '읽은 글의 성경 구절도 링크로 바꾼다', afterFirst.includes('[[요3_16]]'), afterFirst);
+        check(G, '원래 있던 줄은 그대로다', afterFirst.startsWith('첫 줄입니다\n![[말씀 카드.png|300]]') && afterFirst.includes('마지막 줄'));
+
+        // (3) 마크다운 꼴(빈칸이 %20 인 경로)도 찾는다
+        const before = (editor.getValue().match(/구원/g) || []).length;
+        editor.setCursor({ line: lineOf('![둘째]'), ch: 1 });
+        command.editorCheckCallback(false, editor, leaf.view);
+        await waitFor(() => (editor.getValue().match(/구원/g) || []).length > before, 60000, 300);
+        const afterSecond = editor.getValue();
+        check(
+          G,
+          '마크다운 꼴 그림 링크(%20 경로)도 읽는다',
+          (afterSecond.match(/구원/g) || []).length === before + 1 && afterSecond.lastIndexOf('구원') > afterSecond.indexOf('![둘째]') && afterSecond.lastIndexOf('구원') < afterSecond.indexOf('마지막 줄'),
+          afterSecond.slice(-200)
+        );
+
+        // (4) 클립보드 그림 — 커서 자리에 넣는다 (시험 뒤 클립보드 글은 되돌린다)
+        const electron = window.require('electron');
+        const savedText = electron.clipboard.readText();
+        try {
+          const cardSheet = drawLines(['클립보드 시험 문장', '감사와 찬양을 드립니다']);
+          const card = await canvasBytes(cardSheet, 'image/png');
+          electron.clipboard.writeImage(electron.nativeImage.createFromBuffer(Buffer.from(card)));
+          const last = editor.lastLine();
+          editor.setCursor({ line: last, ch: editor.getLine(last).length });
+          app.commands.executeCommandById(commandId('paste-clipboard-image-text'));
+          await waitFor(() => editor.getValue().includes('찬양'), 60000, 300);
+          const pasted = editor.getValue();
+          check(G, '클립보드 그림의 글자를 커서 자리에 넣는다', pasted.includes('찬양') && pasted.indexOf('찬양') > pasted.indexOf('마지막 줄'), pasted.slice(-160));
+
+          // 그림이 없으면 까닭을 알린다
+          electron.clipboard.writeText('그림이 아닌 글');
+          const length = editor.getValue().length;
+          app.commands.executeCommandById(commandId('paste-clipboard-image-text'));
+          await waitFor(() => hasNotice('클립보드에 그림이 없습니다'), 8000, 200);
+          check(G, '클립보드에 그림이 없으면 알리고 아무것도 넣지 않는다', hasNotice('클립보드에 그림이 없습니다') && editor.getValue().length === length);
+        } finally {
+          electron.clipboard.writeText(savedText || '');
+        }
+        const created = app.vault.getFiles().filter((file) => file.path.startsWith(DIR + '/'));
+        check(G, '새 노트·그림 파일을 만들지 않는다', created.length === 3, created.map((file) => file.name).join(', '));
+      } finally {
+        // 편집 화면의 내용을 파일에 적고 닫는다
+        try {
+          await leaf.view?.save?.();
+        } catch (e) {
+          // 무시
+        }
+        await closeLeaf(leaf);
+        closeTestTabs();
+      }
+    }
+
     // ══ 변환 뒤 옵시디언 PDF 뷰어 ══
     if (wants('viewer')) {
       const G = '변환 뒤 옵시디언';
       const pdfPath = [`${ROOT}/감시/스캔본.pdf`, `${ROOT}/쪽 범위/여러 쪽.pdf`, `${ROOT}/일괄/빈 파일.pdf`].find((candidate) => exists(candidate) && app.vault.getAbstractFileByPath(candidate).stat.size > 0);
       if (pdfPath && !document.hidden) {
-        const leaf = app.workspace.getLeaf('tab');
+        const leaf = newTab();
         await leaf.openFile(app.vault.getAbstractFileByPath(pdfPath));
         await waitFor(() => !!leaf.view?.containerEl?.querySelector('.page canvas'), 12000, 250);
         const pages = leaf.view.containerEl.querySelectorAll('.page canvas').length;
         check(G, 'PDF 뷰어가 쪽을 그린다', pages > 0, `쪽 ${pages}`);
-        leaf.detach();
+        await closeLeaf(leaf);
       } else {
         log('PDF 뷰어 확인은 건너뜀(시험할 PDF 가 없거나 창이 가려져 있음)');
       }
@@ -1026,6 +1417,12 @@
   } finally {
     try {
       await closeModals();
+    } catch (e) {
+      // 무시
+    }
+    try {
+      const linterPlugin = app.plugins.plugins['obsidian-linter'];
+      if (R.linterSaved && linterPlugin?.settings) Object.assign(linterPlugin.settings, R.linterSaved);
     } catch (e) {
       // 무시
     }

@@ -11,7 +11,7 @@
 //  --deploy         시험 전에 지금 빌드(main.js·manifest.json·styles.css)를 볼트 플러그인 폴더에 넣는다
 //  --docs <폴더>    실제 문서(hwp·hwpx·pdf 등)가 든 폴더 — 있으면 그 파일들도 가져오기 시험에 넣는다(형식마다 하나씩)
 //  --docs-all       --docs 폴더 바로 안의 문서를 형식마다 하나가 아니라 모두 넣는다(원본은 건드리지 않는다)
-//  --only <묶음>    쉼표로 고른 묶음만: import,watch,batch,meta,rename,pages,photos,templater,hidden,viewer
+//  --only <묶음>    쉼표로 고른 묶음만: import,watch,batch,meta,rename,pages,photos,props,pagemarks,imagetext,templater,hidden,viewer
 //  --keep           시험 자료 임시 폴더를 지우지 않고 남긴다
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -372,6 +372,11 @@ async function main() {
 				state = JSON.parse(decodeURIComponent(raw));
 			} catch {
 				continue;
+			}
+			// 시험 기록이 사라졌으면 옵시디언이 도중에 꺼졌다가 다시 켜진 것 — 20분을 기다리지 않고 바로 알린다
+			if (printed > 0 && !state.log) {
+				report = { done: true, error: '옵시디언이 시험 도중 꺼졌다가 다시 켜졌습니다(충돌 보고서: ~/Library/Logs/DiagnosticReports)', checks: [], log: [] };
+				break;
 			}
 			for (const line of (state.log || []).slice(printed)) console.log(`  · ${line}`);
 			printed = (state.log || []).length;

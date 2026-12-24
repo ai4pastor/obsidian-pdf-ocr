@@ -4,7 +4,13 @@ import { ConversionSource } from './converter';
 import { FolderSuggest } from './folder-suggest';
 import { LOCAL_IMAGE_EXTENSIONS } from './local/localConverter';
 import { BatchOverwriteChoice, MarkerBatchOverwriteDialog } from './modals';
-import { copyOriginalIntoVault, noteExists, renameCollidingSources } from './utils/fileUtils';
+import {
+  applyKeepProperties,
+  copyOriginalIntoVault,
+  existingNoteHasProperties,
+  noteExists,
+  renameCollidingSources,
+} from './utils/fileUtils';
 import { cleanFolderPath, formatSize, sanitizeNoteName, splitFileName } from './utils/names';
 import { PageRange, parsePageRange } from './utils/pageRange';
 
@@ -106,6 +112,8 @@ export class ImportModal extends Modal {
   private mergeNameInput!: HTMLInputElement;
   /** 합친 노트 이름을 사용자가 직접 고쳤는가 — 고쳤으면 기본값으로 덮어쓰지 않는다 */
   private mergeNameEdited = false;
+  /** 합칠 사진의 차례를 ▲▼ 로 직접 바꿨는가 — 바꾸기 전에는 이름순, 바꾼 뒤에는 목록에 보이는 차례대로 합친다 */
+  private manualImageOrder = false;
   private fileInput!: HTMLInputElement;
   private folderPickInput!: HTMLInputElement;
   private pickFolderButton!: HTMLButtonElement;
@@ -218,7 +226,11 @@ export class ImportModal extends Modal {
       cls: 'a4p-import-merge',
     });
     this.mergeLabelEl = mergeLabel.createSpan();
-    this.mergeInput.addEventListener('change', () => this.renderControls());
+    this.mergeInput.addEventListener('change', () => {
+      // 합치기를 켜면 목록의 그림을 합칠 차례(이름순)로 늘어놓아, 보이는 차례가 곧 합치는 차례가 되게 한다
+      if (this.mergeInput.checked) this.sortImagesByName();
+      this.render();
+    });
     this.mergeNameRow = contentEl.createDiv({ cls: 'a4p-import-row' });
     this.mergeNameRow.createEl('label', { text: '합친 노트 이름', cls: 'a4p-import-label' });
     this.mergeNameInput = this.mergeNameRow.createEl('input', {
@@ -434,6 +446,8 @@ export class ImportModal extends Modal {
       });
     }
 
+    // 합치기를 켜 둔 채 사진을 더 넣었으면 목록도 합칠 차례(이름순)로 맞춘다
+    if (this.mergeInput.checked) this.sortImagesByName();
     for (const problem of problems) new Notice(problem, 8000);
     if (overflow > 0) {
       new Notice(`한 번에 ${MAX_FILES}개까지 넣을 수 있습니다 — ${overflow}개는 빼고 받았습니다.`, 8000);
@@ -462,6 +476,20 @@ export class ImportModal extends Modal {
       }
       item.statusEl = text.createDiv({ cls: 'a4p-import-item-status' });
       row.createDiv({ cls: 'a4p-import-item-size', text: formatSize(item.incoming.size) });
+      if (this.phase === 'select' && this.mergeInput.checked && this.mergingImages().includes(item)) {
+        // 합칠 사진의 차례 바꾸기
+        for (const [label, step, hint] of [
+          ['▲', -1, '앞으로'],
+          ['▼', 1, '뒤로'],
+        ] as const) {
+          const move = row.createEl('button', {
+            text: label,
+            cls: 'a4p-import-item-move',
+            attr: { 'aria-label': `${item.name} 합치는 차례를 ${hint}` },
+          });
+          move.addEventListener('click', () => this.moveImage(item, step));
+        }
+      }
       if (this.phase === 'select') {
         const remove = row.createEl('button', {
           text: '빼기',
@@ -476,6 +504,35 @@ export class ImportModal extends Modal {
       this.renderItemStatus(item);
     }
     this.renderControls();
+  }
+
+  /** 합칠 수 있는 그림들(대기 중인 것, 목록에 보이는 차례) */
+  private mergingImages(): ImportItem[] {
+    return this.items.filter((item) => item.supported && item.state === 'waiting' && isImageItem(item));
+  }
+
+  /** 목록 안의 그림들을 이름순으로 다시 늘어놓는다(그림이 아닌 파일의 자리는 그대로) — 차례를 직접 바꾼 뒤에는 하지 않는다 */
+  private sortImagesByName() {
+    if (this.manualImageOrder) return;
+    const sorted = this.mergingImages().sort(byName);
+    let next = 0;
+    this.items = this.items.map((item) =>
+      item.supported && item.state === 'waiting' && isImageItem(item) ? sorted[next++] : item
+    );
+  }
+
+  /** 합칠 사진 하나를 앞(-1)·뒤(+1) 그림과 자리를 바꾼다 */
+  private moveImage(item: ImportItem, step: -1 | 1) {
+    const images = this.mergingImages();
+    const other = images[images.indexOf(item) + step];
+    if (!other) return;
+    const from = this.items.indexOf(item);
+    const to = this.items.indexOf(other);
+    this.items[from] = other;
+    this.items[to] = item;
+    this.manualImageOrder = true;
+    this.render();
+    item.rowEl?.scrollIntoView({ block: 'nearest' });
   }
 
   private renderItemStatus(item: ImportItem) {
@@ -511,10 +568,16 @@ export class ImportModal extends Modal {
           (selecting ? item.state === 'waiting' : item.state === 'failed' || item.state === 'cancelled')
       );
       this.pagesRow.toggle(waiting.some((item) => item.extension === 'pdf'));
-      const images = waiting.filter(isImageItem).sort(byName);
+      const images = this.orderForMerge(waiting.filter(isImageItem));
       const canMerge = images.length >= 2;
       this.mergeRow.toggle(canMerge);
-      this.mergeLabelEl.setText(` 사진·그림 ${images.length}장을 한 노트로 합치기 (이름순으로 이어 붙입니다)`);
+      this.mergeLabelEl.setText(
+        ` 사진·그림 ${images.length}장을 한 노트로 합치기 (` +
+          (this.manualImageOrder ? '목록에 보이는 차례대로' : '이름순으로') +
+          ' 이어 붙입니다' +
+          (this.mergeInput.checked && selecting ? ' — ▲▼로 차례를 바꿀 수 있습니다' : '') +
+          ')'
+      );
       this.mergeNameRow.toggle(canMerge && this.mergeInput.checked);
       if (canMerge && !this.mergeNameEdited) {
         this.mergeNameInput.value = sanitizeNoteName(splitFileName(images[0].name).basename);
@@ -599,10 +662,26 @@ export class ImportModal extends Modal {
     const collides = (job: ImportJob) => noteExists(this.app, job.source);
     const collisionCount = jobs.filter(collides).length;
     if (collisionCount > 0) {
+      const colliding = jobs.filter(collides).map((job) => job.source);
+      const anyProperties = (
+        await Promise.all(colliding.map((source) => existingNoteHasProperties(this.app, source)))
+      ).some(Boolean);
+      let keepProperties = false;
       const choice = await new Promise<BatchOverwriteChoice>((resolve) =>
-        new MarkerBatchOverwriteDialog(this.app, collisionCount, resolve).open()
+        new MarkerBatchOverwriteDialog(
+          this.app,
+          collisionCount,
+          (picked, keep) => {
+            keepProperties = keep;
+            resolve(picked);
+          },
+          anyProperties ? this.plugin.settings.keepPropertiesOnOverwrite ?? true : undefined
+        ).open()
       );
       if (choice === 'cancel') return;
+      if (choice === 'overwrite' && anyProperties) {
+        await applyKeepProperties(this.app, colliding, keepProperties, this.plugin.settings);
+      }
       // 새 이름으로 — 있던 노트는 그대로 두고 「이름 2」처럼 번호를 붙여 만든다
       if (choice === 'rename') renameCollidingSources(this.app, jobs.map((job) => job.source));
       if (choice === 'skip') {
@@ -705,7 +784,7 @@ export class ImportModal extends Modal {
    * 그림들은 이름순으로 한 건이 되고(목록에서 첫 그림이 있던 자리에), 나머지는 파일마다 한 건이다.
    */
   private buildJobs(targets: ImportItem[], folderPath: string, pageRange: PageRange | null): ImportJob[] {
-    const images = this.mergeInput.checked ? targets.filter(isImageItem).sort(byName) : [];
+    const images = this.mergeInput.checked ? this.orderForMerge(targets.filter(isImageItem)) : [];
     const merging = images.length >= 2 ? new Set(images) : new Set<ImportItem>();
     const jobs: ImportJob[] = [];
     let mergedAdded = false;
@@ -720,6 +799,11 @@ export class ImportModal extends Modal {
       jobs.push({ source: this.toSource(item, folderPath, pageRange), items: [item] });
     }
     return jobs;
+  }
+
+  /** 합치는 차례 — 차례를 직접 바꿨으면 목록에 보이는 대로, 아니면 이름순(숫자는 숫자 순서) */
+  private orderForMerge(images: ImportItem[]): ImportItem[] {
+    return this.manualImageOrder ? images : [...images].sort(byName);
   }
 
   /** 실패했거나 취소된 파일만 다시 변환한다(이미 된 파일은 그대로 둔다) */

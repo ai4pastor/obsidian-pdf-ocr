@@ -82,6 +82,24 @@ export async function checkLocalOcr(): Promise<OcrSupport> {
 }
 
 
+/**
+ * PDF 쪽 표시 줄을 만드는 함수. 원본 PDF 가 볼트에 남아 있으면 그 쪽으로 가는 링크(눌러서 원본 쪽을 본다),
+ * 아니면(컴퓨터에서 가져온 파일·변환 뒤 원본을 지우는 설정) 글자만.
+ */
+export function pageMarkerFor(
+  settings: MarkerSettings,
+  source: ConversionSource
+): (page: number) => string {
+  const original = source.vaultFile;
+  const keepsOriginal = !!original && (!settings.deleteOriginal || !!source.pages);
+  // 링크를 끊는 글자(# | ^ [ ])가 이름에 든 파일은 링크로 적을 수 없어 글자만 적는다
+  const linkable = !!original && !/[#|^[\]]/.test(original.path);
+  if (original && keepsOriginal && linkable) {
+    return (page) => `[[${original.path}#page=${page}|— ${page}쪽 —]]`;
+  }
+  return (page) => `— ${page}쪽 —`;
+}
+
 export class LocalConverter extends BaseConverter {
   async convert(
     app: App,
@@ -121,7 +139,7 @@ export class LocalConverter extends BaseConverter {
 
     // 일괄 변환에서 덮어쓰기를 이미 확인받았으면 파일별 다이얼로그 생략
     if (!options?.overwriteExisting) {
-      if (!(await checkForExistingFiles(app, source))) {
+      if (!(await checkForExistingFiles(app, source, settings))) {
         if (options?.report) options.report.skipped = true;
         return true;
       }
@@ -159,6 +177,7 @@ export class LocalConverter extends BaseConverter {
           settings,
           onStatus: setStatus,
           pages: source.pages?.pages,
+          pageMarker: settings.pdfPageMarkers ? pageMarkerFor(settings, source) : undefined,
         });
       }
 

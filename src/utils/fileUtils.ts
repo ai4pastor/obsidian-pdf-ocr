@@ -3,6 +3,7 @@ import { MarkerSettings } from '../settings';
 import { ExistingNoteChoice, ExistingNoteDialog } from '../modals';
 import { ConversionSource, targetMdPath } from '../converter';
 import { convertBibleReferences, unwrapLinksFromUnderline } from './bibleLinks';
+import { splitFrontmatter, tidyMarkdown } from './markdownTidy';
 import { markSelfWrite } from './selfWrites';
 
 /** 폴더가 없으면 만든다 — 여러 단계('a/b/c')도 위에서부터 차례로 */
@@ -75,26 +76,80 @@ export function renameCollidingSources(app: App, sources: ConversionSource[]): v
 }
 
 /**
+ * 이 변환 대상의 결과 노트가 이미 있고, 그 노트에 속성 칸(맨 위 --- … ---)이 있는가.
+ * 색인(metadataCache)만 보지 않고 파일을 읽어 본다 — 속성 칸의 형식이 깨진 노트는 색인에 속성이 없지만,
+ * 그런 노트도 덮어쓸 때 속성 칸을 지킬 수 있어야 한다.
+ */
+export async function existingNoteHasProperties(app: App, source: ConversionSource): Promise<boolean> {
+  const note = app.vault.getAbstractFileByPath(targetMdPath(source));
+  if (!(note instanceof TFile)) return false;
+  const frontmatter = app.metadataCache.getFileCache(note)?.frontmatter;
+  if (frontmatter && Object.keys(frontmatter).length > 0) return true;
+  try {
+    // 속성 칸에 글이 한 줄이라도 있어야 지킬 것이 있다
+    return /[^\s-]/.test(splitFrontmatter(await app.vault.cachedRead(note)).frontmatter);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * 같은 이름의 노트가 이미 있으면 「덮어쓰기 / 새 이름으로 만들기 / 취소」를 묻는다.
  * 없거나 덮어쓰기·새 이름을 골랐으면 true(새 이름이면 source.basename 을 바꿔 둔다), 취소면 false.
+ * 있던 노트에 속성 칸이 있으면 「속성은 그대로 두기」도 함께 묻고, 고른 값은 설정에 기억한다.
  */
 export async function checkForExistingFiles(
   app: App,
-  source: ConversionSource
+  source: ConversionSource,
+  settings?: MarkerSettings
 ): Promise<boolean> {
   if (!noteExists(app, source)) return true;
   const mdPath = targetMdPath(source);
   const newName = nextFreeBasename(app, source.folderPath, source.basename);
+  const hasProperties = await existingNoteHasProperties(app, source);
+  let keepProperties = false;
   const choice = await new Promise<ExistingNoteChoice>((resolve) =>
     // 버튼 없이 닫아도(X·ESC) 창이 'cancel' 을 돌려준다 — 기다리던 변환이 멈춰 서지 않는다
-    new ExistingNoteDialog(app, mdPath, newName, resolve).open()
+    new ExistingNoteDialog(
+      app,
+      mdPath,
+      newName,
+      (picked, keep) => {
+        keepProperties = keep;
+        resolve(picked);
+      },
+      hasProperties ? settings?.keepPropertiesOnOverwrite ?? true : undefined
+    ).open()
   );
   if (choice === 'cancel') return false;
+  if (choice === 'overwrite' && hasProperties) {
+    source.keepProperties = keepProperties;
+    if (settings) settings.keepPropertiesOnOverwrite = keepProperties;
+  }
   if (choice === 'rename') {
     // 묻는 사이에 그 이름이 쓰였을 수 있으므로 한 번 더 고른다
     source.basename = nextFreeBasename(app, source.folderPath, source.basename);
   }
   return true;
+}
+
+/**
+ * 여러 파일을 한꺼번에 변환할 때 「모두 덮어쓰기」를 골랐으면, 속성 칸이 있는 노트를 덮어쓰는 대상에 「속성은 그대로 두기」를 건다.
+ * 고른 값은 설정에 기억한다(저장은 부르는 쪽이).
+ */
+export async function applyKeepProperties(
+  app: App,
+  sources: ConversionSource[],
+  keepProperties: boolean,
+  settings: MarkerSettings
+): Promise<void> {
+  let any = false;
+  for (const source of sources) {
+    if (!(await existingNoteHasProperties(app, source))) continue;
+    any = true;
+    source.keepProperties = keepProperties;
+  }
+  if (any) settings.keepPropertiesOnOverwrite = keepProperties;
 }
 
 /** 마크다운 링크 주소에 쓸 수 있게 — 공백·괄호는 링크를 끊으므로 퍼센트 인코딩(한글은 그대로 둬 읽기 쉽게) */
@@ -213,14 +268,27 @@ export async function createMarkdownFile(
 
   // 성경 구절 자동 wikilink 변환
   if (settings.bibleLinkConvert ?? true) {
-    markdown = convertBibleReferences(markdown);
+    // 방금 변환한 글에는 속성 칸이 없다 — 맨 위 가로줄(---)을 속성 칸으로 잘못 보지 않게 보호를 끈다
+    markdown = convertBibleReferences(markdown, { frontmatter: false });
   }
   // 링크가 든 밑줄 태그는 벗긴다 — 그대로 두면 편집 화면(Live Preview)에서 링크가 눌리지 않음
   markdown = unwrapLinksFromUnderline(markdown);
+  // 길게 이어진 점선·빈 줄 정리
+  markdown = tidyMarkdown(markdown);
 
+  source.keptProperties = false;
   const existingFile = app.vault.getAbstractFileByPath(filePath);
   if (existingFile instanceof TFile) {
     file = existingFile;
+    if (source.keepProperties) {
+      // 있던 노트의 속성 칸은 그대로 두고 본문만 바꾼다(열려 있는 편집 화면의 저장 전 내용도 먼저 적는다)
+      await flushOpenEditors(app, file);
+      const { frontmatter } = splitFrontmatter(await app.vault.read(file));
+      if (frontmatter) {
+        markdown = (frontmatter.endsWith('\n') ? frontmatter : frontmatter + '\n') + markdown;
+        source.keptProperties = true;
+      }
+    }
     await app.vault.modify(file, markdown);
   } else {
     file = await app.vault.create(filePath, markdown);

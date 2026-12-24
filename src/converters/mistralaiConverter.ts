@@ -75,7 +75,7 @@ export class MistralAIConverter extends BaseConverter {
 
     // 일괄 변환에서 덮어쓰기를 이미 확인받았으면 파일별 다이얼로그 생략
     if (!options?.overwriteExisting) {
-      if (!(await checkForExistingFiles(app, source))) {
+      if (!(await checkForExistingFiles(app, source, settings))) {
         if (options?.report) options.report.skipped = true;
         return true;
       }

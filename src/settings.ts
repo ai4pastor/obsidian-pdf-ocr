@@ -76,6 +76,10 @@ export interface MarkerSettings {
   // 「컴퓨터에서 가져와 변환」 창이 마지막으로 쓴 폴더(볼트 맨 위면 '')와 원본 함께 넣기 선택
   importFolder?: string;
   importKeepOriginal?: boolean;
+  // 같은 이름 노트를 덮어쓸 때 「있던 노트의 속성은 그대로 두기」를 마지막으로 어떻게 골랐는지(확인 창의 처음 값)
+  keepPropertiesOnOverwrite?: boolean;
+  // 로컬 엔진: PDF 를 변환할 때 쪽이 바뀌는 자리에 쪽 번호를 적는다(볼트 안 PDF 면 그 쪽으로 가는 링크)
+  pdfPageMarkers?: boolean;
 }
 
 export const DEFAULT_SETTINGS: MarkerSettings = {
@@ -112,6 +116,8 @@ export const DEFAULT_SETTINGS: MarkerSettings = {
   ocrPageImages: true,
   importFolder: '',
   importKeepOriginal: false,
+  keepPropertiesOnOverwrite: true,
+  pdfPageMarkers: false,
 };
 
 export class MarkerSettingTab extends PluginSettingTab {
@@ -226,6 +232,19 @@ export class MarkerSettingTab extends PluginSettingTab {
       .addToggle((toggle) =>
         toggle.setValue(this.plugin.settings.removeHeaderFooter ?? false).onChange(async (value) => {
           this.plugin.settings.removeHeaderFooter = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('PDF 쪽 번호 표시')
+      .setDesc(
+        'PDF를 변환할 때 쪽이 바뀌는 자리마다 「— 12쪽 —」을 적습니다. 볼트 안의 PDF면 누르면 원본의 그 쪽이 열리는 링크가 됩니다. ' +
+          '책·논문처럼 인용할 때 쪽수가 필요한 자료에 좋습니다. 켜면 쪽을 넘어가는 문단은 쪽 표시에서 나뉩니다.'
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.pdfPageMarkers ?? false).onChange(async (value) => {
+          this.plugin.settings.pdfPageMarkers = value;
           await this.plugin.saveSettings();
         })
       );

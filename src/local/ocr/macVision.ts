@@ -1,4 +1,5 @@
 import { execFile } from 'child_process';
+import * as os from 'os';
 import type { OcrPage } from './types';
 
 /**
@@ -76,12 +77,35 @@ export async function checkMacVision(): Promise<{ korean: boolean; languages: st
   return { korean: !!out.korean, languages: out.languages ?? [] };
 }
 
-export async function recognizeWithMacVision(imagePaths: string[]): Promise<OcrPage[]> {
-  if (imagePaths.length === 0) return [];
+/** 한 번에 띄우는 글자 인식 프로세스 수 — Vision 은 한 쪽을 코어 하나로 읽으므로 나눠 돌리면 그만큼 빨리 끝난다 */
+const MAX_PARALLEL = 4;
+
+async function recognizeGroup(imagePaths: string[]): Promise<OcrPage[]> {
   const out = JSON.parse(await runOsascript(imagePaths, 60_000 + imagePaths.length * 30_000));
   const pages: OcrPage[] = (out.pages ?? []).map((p: any) => ({
     lines: Array.isArray(p.lines) ? p.lines : [],
     error: p.error,
   }));
-  return pages;
+  // 결과 수가 모자라면 빈 쪽으로 채워 순서를 지킨다
+  return imagePaths.map((_, index) => pages[index] ?? { lines: [], error: 'NO_RESULT' });
+}
+
+/**
+ * 그림 여러 장을 읽는다 — 들어온 순서대로 결과를 돌려준다.
+ * 여러 장이면 프로세스 몇 개에 고루 나눠 함께 돌린다(8쪽 실측: 하나로 15초 → 넷으로 6초).
+ */
+export async function recognizeWithMacVision(imagePaths: string[]): Promise<OcrPage[]> {
+  if (imagePaths.length === 0) return [];
+  const cores = Math.max(1, os.cpus()?.length ?? 1);
+  const workers = Math.max(1, Math.min(MAX_PARALLEL, imagePaths.length, Math.floor(cores / 2)));
+  if (workers === 1) return recognizeGroup(imagePaths);
+  // 이어진 쪽끼리 한 묶음 — 묶음 크기는 고르게
+  const size = Math.ceil(imagePaths.length / workers);
+  const groups: string[][] = [];
+  for (let start = 0; start < imagePaths.length; start += size) groups.push(imagePaths.slice(start, start + size));
+  // 한 프로세스가 실패해도 나머지가 끝나기를 기다린 뒤에 오류를 넘긴다(도는 중에 임시 폴더를 지우지 않게)
+  const settled = await Promise.allSettled(groups.map((group) => recognizeGroup(group)));
+  const failed = settled.find((result): result is PromiseRejectedResult => result.status === 'rejected');
+  if (failed) throw failed.reason;
+  return settled.flatMap((result) => (result as PromiseFulfilledResult<OcrPage[]>).value);
 }

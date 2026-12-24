@@ -5,12 +5,27 @@ import type { PDFDocumentProxy } from 'pdfjs-dist/legacy/build/pdf.mjs';
 const SMALL_IMAGE_LONG_SIDE = 1200;
 const SMALL_IMAGE_TARGET = 1600;
 
+/**
+ * 캔버스를 그림 파일 바이트로 만든다.
+ * canvas.toBlob 은 쓰지 않는다 — 크롬은 toBlob 을 「한가할 때」 하는 일로 미루는데, 옵시디언 창이 다른 창에 가려지거나
+ * 최소화되면 한가한 때가 오지 않아 그림 한 장마다 4~6초씩 기다린다(16쪽 스캔본 실측: 그림 저장에만 160초 → 고친 뒤 몇 초).
+ * toDataURL 은 그 자리에서 바로 만들어 창이 가려져 있어도 늦어지지 않는다. 되돌리지 말 것.
+ */
+function canvasToBytes(canvas: HTMLCanvasElement, type: 'image/png' | 'image/jpeg', quality?: number): Uint8Array {
+  const url = canvas.toDataURL(type, quality);
+  const comma = url.indexOf(',');
+  // 만들지 못하면 크롬은 "data:," 만 돌려준다
+  if (comma < 0 || !url.startsWith(`data:${type}`) || comma === url.length - 1) {
+    throw new Error(type === 'image/png' ? '그림을 PNG로 만들지 못했습니다' : '그림을 JPEG로 만들지 못했습니다');
+  }
+  const decoded = Buffer.from(url.slice(comma + 1), 'base64');
+  const bytes = new Uint8Array(decoded.byteLength);
+  bytes.set(decoded);
+  return bytes;
+}
+
 export async function canvasToPng(canvas: HTMLCanvasElement): Promise<Uint8Array> {
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, 'image/png')
-  );
-  if (!blob) throw new Error('그림을 PNG로 만들지 못했습니다');
-  return new Uint8Array(await blob.arrayBuffer());
+  return canvasToBytes(canvas, 'image/png');
 }
 
 function whiteCanvas(width: number, height: number) {
@@ -36,11 +51,7 @@ async function downscaledJpeg(source: HTMLCanvasElement, longSide: number): Prom
   try {
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, 'image/jpeg', 0.85)
-    );
-    if (!blob) throw new Error('쪽 그림을 JPEG로 만들지 못했습니다');
-    return new Uint8Array(await blob.arrayBuffer());
+    return canvasToBytes(canvas, 'image/jpeg', 0.85);
   } finally {
     releaseCanvas(canvas);
   }
@@ -102,11 +113,7 @@ export async function imageFileToOcrImages(
     try {
       embed.ctx.imageSmoothingQuality = 'high';
       embed.ctx.drawImage(bitmap, 0, 0, embed.canvas.width, embed.canvas.height);
-      const blob = await new Promise<Blob | null>((resolve) =>
-        embed.canvas.toBlob(resolve, 'image/jpeg', 0.85)
-      );
-      if (!blob) throw new Error('그림을 JPEG로 만들지 못했습니다');
-      return { png, jpeg: new Uint8Array(await blob.arrayBuffer()) };
+      return { png, jpeg: canvasToBytes(embed.canvas, 'image/jpeg', 0.85) };
     } finally {
       releaseCanvas(embed.canvas);
     }
